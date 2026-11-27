@@ -21,6 +21,7 @@ Bumps:
 - Validation: size limit, at most 200 table rows, text content type, table found, opus, sonnet and haiku present, Haiku 5.5 with its long-prompt tier, no model twice, values in range and in order (cache read < input < output, cache write ≥ input). Any failure: whole fetch discarded, never mixed with `PRICES`.
 - Stored table: same checks on read. Older than `PRICES_CHECKED_AT`: ignored. Unreadable store: fetch still tried.
 - Model missing from the fetched table: its `PRICES` match.
+- 1-hour cache writes: `ephemeral_1h_input_tokens` at `CACHE_1H_FACTOR` (2) × input, as the page's "Cache write" table says; the rest of `cache_creation_input_tokens` at the 5-minute price. More hour-long writes than writes: clamped, never refused.
 - Fetched text: numbers only past the parser. Never to the model, never into the SVG.
 - `PRICES`: refresh on a new model or a price change, with the check date in its comment, in `PRICES_CHECKED_AT` and in the README.
 - Tests: `tests/prices.test.ts`, each source and the main discard reasons.

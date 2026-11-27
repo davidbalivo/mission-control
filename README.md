@@ -45,7 +45,9 @@ Tokens from Claude Code × a price table. Price sources, first valid one wins:
 
 A fetch with any doubtful value: discarded whole. No credentials and no user data in the request.
 
-Not priced: fast mode, 1-hour cache writes, US-only inference. No signal from Claude Code for them.
+1-hour cache writes cost twice the input price, as on that page. The main thread asks for them; subagents use 5-minute writes.
+
+Not priced: fast mode, US-only inference. No signal from Claude Code for them.
 
 ## Step tool
 

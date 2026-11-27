@@ -97,9 +97,23 @@ const start = async ($: Engine): Promise<void> => {
   await $.session.start({ cwd: '/home/me/repo', surface: null, isInteractive: true })
 }
 
+type TestUsage = {
+  model: string
+  input_tokens: number
+  output_tokens: number
+  cache_read_input_tokens: number
+  cache_creation_input_tokens: number
+  ephemeral_5m_input_tokens?: number
+  ephemeral_1h_input_tokens?: number
+}
+
 // One subagent that sends `input` uncached tokens to `model` and ends: the
 // cost its row shows.
-const costOf = async ($: Engine, model: string, input: number): Promise<string | undefined> => {
+const costOf = ($: Engine, model: string, input: number): Promise<string | undefined> =>
+  costOfUsage($, { model, input_tokens: input, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+
+// One subagent whose whole turn used `usage`: the cost its row shows.
+const costOfUsage = async ($: Engine, usage: TestUsage): Promise<string | undefined> => {
   await $.agent.spawn({
     tool_use_id: 'toolu_1',
     prompt: 'Map the code',
@@ -117,7 +131,7 @@ const costOf = async ($: Engine, model: string, input: number): Promise<string |
     answer: 'Done',
     durationMs: 1000,
     isAborted: false,
-    usage: { model, input_tokens: input, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    usage,
   })
   const ui = await $.ui.mount({ plugin: 'mission-control', surface: 'desktop', component: 'Pane', requestId: 'mission-control', props: PANE })
   const rows = await ui.findAll({ type: 'Svg' })
@@ -274,4 +288,52 @@ test('the alias claude-opus-4-0 takes the page row of Opus 4', async ($, on) => 
   await start($)
 
   expect(await costOf($, 'claude-opus-4-0', 1_000_000)).toBe('$15.0')
+})
+
+// 1M tokens written to the cache, all of them or more for an hour, on Opus 5.5
+// at the built-in $4 input: an hour-long write bills at $8, a 5-minute one at $5.
+const HOUR_WRITES: TestUsage = {
+  model: 'claude-opus-5-5',
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 1_000_000,
+  ephemeral_5m_input_tokens: 0,
+  ephemeral_1h_input_tokens: 1_000_000,
+}
+
+test('an hour-long cache write costs twice the input', async ($, on) => {
+  world(on, 'refused')
+  await start($)
+
+  expect(await costOfUsage($, HOUR_WRITES)).toBe('$8.00')
+})
+
+test('cache writes with no lifetime keep the 5-minute price', async ($, on) => {
+  world(on, 'refused')
+  await start($)
+
+  expect(await costOfUsage($, { ...HOUR_WRITES, ephemeral_5m_input_tokens: undefined, ephemeral_1h_input_tokens: undefined })).toBe('$5.00')
+})
+
+test('hour-long writes past the writes count as the writes', async ($, on) => {
+  world(on, 'refused')
+  await start($)
+
+  expect(await costOfUsage($, { ...HOUR_WRITES, ephemeral_1h_input_tokens: 2_000_000 })).toBe('$8.00')
+})
+
+test("the main thread's steps price hour-long writes", async ($, on) => {
+  world(on, 'refused')
+  on('turn.step', async function* (_: unknown, e: { turnId: string; index: number }) {
+    return { turnId: e.turnId, index: e.index, answer: 'x', toolUses: [], stopReason: 'end_turn', usage: HOUR_WRITES }
+  } as never)
+  await start($)
+  const stream = $.turn.step({ turnId: 't9', index: 0, model: 'claude-opus-5-5', messages: [], system: [], tools: [] } as never)
+  for await (const _ of stream as AsyncIterable<unknown>) void _
+
+  const ui = await $.ui.mount({ plugin: 'mission-control', surface: 'desktop', component: 'Pane', requestId: 'mission-control', props: PANE })
+  const rows = await ui.findAll({ type: 'Svg' })
+  await ui.unmount()
+  expect(rows.map(r => String(r.props.alt)).some(a => a.includes('Main thread') && a.includes('$8.00 ·'))).toBe(true)
 })

@@ -300,7 +300,13 @@ type Usage = {
   output_tokens: number
   cache_read_input_tokens: number
   cache_creation_input_tokens: number
+  /** The part of the cache writes kept for an hour; absent when the API named no lifetime. */
+  ephemeral_1h_input_tokens?: number
 }
+
+// A 1-hour cache write bills at twice the base input price (the pricing
+// page's "Cache write" table); every other write at the 5-minute price.
+const CACHE_1H_FACTOR = 2
 
 // Everything the request sent, cached or not.
 const inputOf = (u: Usage): number =>
@@ -318,11 +324,15 @@ const priceOf = (model: string, prompt = 0): Price => {
 
 const costOf = (model: string, u: Usage): number => {
   const [i, o, r, w] = priceOf(model, inputOf(u))
+  const writes = u.cache_creation_input_tokens || 0
+  // Never more hour-long writes than writes: a few responses report more.
+  const hour = Math.min(writes, u.ephemeral_1h_input_tokens || 0)
   return (
     ((u.input_tokens || 0) * i +
       (u.output_tokens || 0) * o +
       (u.cache_read_input_tokens || 0) * r +
-      (u.cache_creation_input_tokens || 0) * w) /
+      (writes - hour) * w +
+      hour * i * CACHE_1H_FACTOR) /
     1e6
   )
 }
