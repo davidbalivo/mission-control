@@ -12,9 +12,19 @@ A Claude Code mod that shows your session and its subagents in a live side panel
 ## Using the panel
 
 - The panel opens when a session starts. `/mission-control` opens and closes it.
-- Finished and stopped runs fold to one line. The ▸ arrow unfolds them.
+- Finished, stopped and interrupted runs fold to one line. The ▸ arrow unfolds them.
 - The ■ button stops a running subagent once its current request or tool call ends. The agent that started it reads that it was stopped. The button exists only in the desktop app.
 - The terminal shows the same data as text.
+
+## Resumed conversations
+
+The panel keeps each session's figures on disk and shows them again when you resume that conversation.
+
+- Subagents that were still running when the session closed come back as "interrupted".
+- A fork, or a session from before version 0.8.0, has no saved figures. Its main thread then shows Claude Code's own cost total with a `~` in front (`~$3.25`): an estimate that also includes the subagents of that time.
+- Up to 200 sessions are kept, about 1.5 MB in all, and none older than Claude Code's `cleanupPeriodDays` (30 days by default). The oldest go first.
+- What is kept: the figures, plus each subagent's title and step note, in plain text, in the plugin's store under `~/.claude/plugins/store/`. One store for all projects on the machine.
+- The same conversation open in two windows at once: each writes over the other, and the last one to write wins.
 
 ## Install
 

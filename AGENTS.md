@@ -24,3 +24,15 @@ Bumps:
 - Fetched text: numbers only past the parser. Never to the model, never into the SVG.
 - `PRICES`: refresh on a new model or a price change, with the check date in its comment, in `PRICES_CHECKED_AT` and in the README.
 - Tests: `tests/prices.test.ts`, each source and the main discard reasons.
+
+## Snapshots across resumes
+
+- Why: `$.state` lives as long as the session in its process. A resume runs in a new process and starts empty, and the loaded history raises no `turn.step` or `agent.spawn` again.
+- Key: `session:<id>` in `$.store`, one per session, no shared index (several processes write the store at once). Shape `{ v, savedAt, agents, main, expanded }`, `v` = `SNAP_VERSION`.
+- Write: only when something changed (`markDirty` after every write to `agents`, `main` or `expanded`; `isDirty` starts true for hot reloads), every `SNAP_EVERY_TICKS` ticks of the clock, at each `turn.complete` and in `session.end` with `e.sessionId` while `next.budget` has `SNAP_END_MIN_MS` left. `isDirty` is cleared before the reads. An empty session writes nothing. A write never goes under an id other than `main.sessionId`.
+- Restore: `ensureSession`, keyed by `$.session.id()`, so a new id is always checked anew. Called at `session.start`, at `classic.SessionStart` with a source other than `startup` (`/clear`, `/resume` and `/branch` in the process raise no `session.start` and reset `$.state`), at each tick, before each model request and before each write. Atoms whose `main.sessionId` already matches are left alone (hot reload). Runs left `running` become `interrupted`; `isStopRequested` is never restored.
+- Read checks: whole snapshot or nothing, as for prices. Each module copy reads a session's key before its first write; a read that fails blocks writes for that id.
+- No snapshot and engine cost > 0 (fork, older session): `main.costUsd` = `$.session.usage().cost.usd`, `isCostRestored`, drawn with `~`.
+- Eviction: at session start and after a failed write, oldest first, past `SNAP_MAX_COUNT`, `SNAP_MAX_BYTES` or `cleanupPeriodDays`. Never in `session.end`.
+- Known limit: the same session open in two processes. Both restore one snapshot and the last write wins.
+- Tests: `tests/resume.test.ts`. The in-process session switch fakes `$.state` (`heldState`) to reset it as the engine does.

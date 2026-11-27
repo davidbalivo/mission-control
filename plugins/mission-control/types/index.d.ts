@@ -1,5 +1,8 @@
-/** `stopped`: the person stopped it from the panel. */
-export type AgentStatus = 'running' | 'done' | 'failed' | 'stopped'
+/**
+ * `stopped`: the person stopped it from the panel. `interrupted`: it was still
+ * running when its process ended, and the session came back without it.
+ */
+export type AgentStatus = 'running' | 'done' | 'failed' | 'stopped' | 'interrupted'
 
 export type AgentRun = {
   id: string
@@ -74,6 +77,14 @@ export type Main = {
   costUsd: number
   /** Empty off a subscription or before the first reading. */
   limits: Limit[]
+  /** The session these figures belong to; absent until the panel checked it. */
+  sessionId?: string
+  /**
+   * `costUsd` started from the engine's own total for what the panel did not
+   * see (a session resumed with no snapshot): an estimate that also holds the
+   * subagents of that time.
+   */
+  isCostRestored?: boolean
 }
 
 declare module 'claude-code' {

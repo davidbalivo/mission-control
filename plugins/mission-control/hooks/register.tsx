@@ -48,6 +48,7 @@ const S = {
   isFinished: 'finished',
   isFailed: 'failed',
   isStopped: 'stopped',
+  isInterrupted: 'interrupted',
   stopping: 'stopping',
   agent: 'agent',
   agents: 'agents',
@@ -536,15 +537,20 @@ const crab = (x: number, y: number, costume: Costume, isWalking: boolean, scale:
 const failedMark = (x: number, y: number): string =>
   `<path class="sF" d="M${x - 4} ${y - 4}l8 8M${x + 4} ${y - 4}l-8 8" stroke-width="1.8" stroke-linecap="round"/>`
 
-// Runs that fold to one line: those that ended well, and those stopped from the panel.
-const isFoldable = (a: AgentRun): boolean => a.status === 'done' || a.status === 'stopped'
+// Runs that fold to one line: those that ended well, those stopped from the
+// panel, and those whose process ended under them.
+const isFoldable = (a: AgentRun): boolean => a.status === 'done' || a.status === 'stopped' || a.status === 'interrupted'
+
+// How a run ended when it is not a plain finish or a failure, said after its title.
+const endWordOf = (a: AgentRun): string =>
+  a.status === 'stopped' ? S.isStopped : a.status === 'interrupted' ? S.isInterrupted : ''
 
 // Runs whose slot holds a Button beside the drawing: the stop, or the fold arrow.
 const hasSlotButton = (a: AgentRun): boolean => a.status === 'running' || isFoldable(a)
 
 // What a run says it is, for a screen reader.
 const stateOf = (a: AgentRun): string =>
-  a.status === 'running' ? (a.isStopRequested ? S.stopping : S.isRunning) : a.status === 'stopped' ? S.isStopped : a.status === 'failed' ? S.isFailed : S.isFinished
+  a.status === 'running' ? (a.isStopRequested ? S.stopping : S.isRunning) : a.status === 'failed' ? S.isFailed : endWordOf(a) || S.isFinished
 
 const svg = (W: number, H: number, body: string): string =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${PANE_CSS}${CRAB_CSS}${body}</svg>`
@@ -717,7 +723,7 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
 
   // Row 2, left: the cost, then the tokens, then sent and generated; a group
   // that does not fit is left out whole, the last first.
-  const cost = fmtCost(m.costUsd)
+  const cost = mainCost(m)
   const figures = spaced(
     [
       [{ w: boldWidth(cost, SIZE_KEY), body: `<tspan class="mvC" font-size="${SIZE_KEY}" font-weight="600">${xml(cost)}</tspan>` }],
@@ -947,8 +953,9 @@ const agentSvg = (W: number, row: TreeRow, at: number, bodyIdx: number, isFold =
   if (isFold) {
     const [y] = baselines(H, 1, 0)
     const size = isSub ? 11 : 12
-    // A stopped run keeps saying so after its title, bold in the light `.mk` grey.
-    const stopped = a.status === 'stopped' ? ` · ${S.isStopped}` : ''
+    // A stopped or interrupted run keeps saying so after its title, bold in the light `.mk` grey.
+    const endWord = endWordOf(a)
+    const stopped = endWord ? ` · ${endWord}` : ''
     const titleW = Math.max(0, c2 - METRIC_COLS[1] - x0 - 12 - textWidth(stopped, 11))
     const title = xml(fitText(a.description || a.type, size, titleW)) + (stopped ? `<tspan class="mk" font-size="11" font-weight="600">${xml(stopped)}</tspan>` : '')
     return svg(
@@ -996,12 +1003,12 @@ ${mark}${groupEnd}`,
   if (a.round > 1) meta.push([` · ${S.round} ${a.round}`, 'mk'])
   if (row.kids > 0) meta.push([` · ↳ ${row.kids} ${S.sub}`, 's'])
   // The run's end, when it is not a plain finish, bold: a failure in red, a stop
-  // in the light `.mk` grey.
+  // or an interruption in the light `.mk` grey.
   const [tail, tailCls] =
     a.status === 'failed'
       ? [` · ${S.failed}`, 'cF']
-      : a.status === 'stopped'
-        ? [` · ${S.isStopped}`, 'mk']
+      : endWordOf(a)
+        ? [` · ${endWordOf(a)}`, 'mk']
         : a.isStopRequested
           ? [` · ${S.stopping}…`, 'mk']
           : ['', '']
@@ -1052,7 +1059,7 @@ const ctxBar = (pct: number, width: number): string => {
   return '█'.repeat(filled) + '░'.repeat(Math.max(0, width - filled))
 }
 
-const STATUS_GLYPH: Record<AgentStatus, string> = { running: '●', done: '✓', failed: '✗', stopped: '■' }
+const STATUS_GLYPH: Record<AgentStatus, string> = { running: '●', done: '✓', failed: '✗', stopped: '■', interrupted: '◌' }
 
 // Opens the agents pane, or closes it when it is up; true when it ends up open.
 async function togglePane($: EngineInterface): Promise<boolean> {
@@ -1094,10 +1101,13 @@ async function refreshEnv($: EngineInterface): Promise<void> {
 
 const mainModel = (m: Main): string => (m.model ? (m.effort ? `${modelName(m.model)} · ${m.effort}` : modelName(m.model)) : '—')
 
+// The main thread's cost; `~` when it starts from the engine's restored total.
+const mainCost = (m: Main): string => `${m.isCostRestored ? '~' : ''}${fmtCost(m.costUsd)}`
+
 // The main thread's section in words: for a screen reader and the terminal.
 const mainSummary = (m: Main): string[] => [
   `${S.context} ${m.ctxPct ?? 0}%${m.ctxWindow ? ` ${fmtTokens(m.ctxTokens ?? 0)} / ${fmtWindow(m.ctxWindow)}` : ''}`,
-  `${fmtCost(m.costUsd)} · ${fmtTokens(m.tokens)} ${S.tokensWord} · in ${fmtTokens(m.inputTokens)} out ${fmtTokens(m.outputTokens)}`,
+  `${mainCost(m)} · ${fmtTokens(m.tokens)} ${S.tokensWord} · in ${fmtTokens(m.inputTokens)} out ${fmtTokens(m.outputTokens)}`,
   ...limitsOf(m.limits).map(l => `${l.label} ${l.pct}%`),
 ]
 
@@ -1109,6 +1119,255 @@ const measured = (prev: Main, u: Pick<SessionUsage, 'context' | 'rateLimits'>): 
   ctxPct: u.context.percent,
   limits: u.rateLimits.map(r => ({ kind: r.kind, pct: r.percentUsed })),
 })
+
+// ---------------------------------------------------------------------------
+// The panel across resumes. `$.state` lives as long as the session in its
+// process: a resumed conversation runs in a new process and starts empty, and
+// the history it loads raises no `turn.step` or `agent.spawn` again. So each
+// session's figures are kept in `$.store` under `session:<id>` and put back
+// when the session comes back under the same id. A fork gets a new id and no
+// snapshot: like a session from before snapshots, it starts from the engine's
+// own cost total, marked as restored.
+
+const SNAP_PREFIX = 'session:'
+const SNAP_VERSION = 1
+// The store holds 4 MiB for the plugin, prices included: snapshots keep to at
+// most this many, and this many bytes of JSON in all, the oldest going first.
+const SNAP_MAX_COUNT = 200
+const SNAP_MAX_BYTES = 1_500_000
+// The clock's ticks (one a second) between writes while something changed.
+const SNAP_EVERY_TICKS = 3
+// Snapshots older than the person's `cleanupPeriodDays` go too, as their
+// transcripts do; this many days when the setting cannot be read.
+const SNAP_DEFAULT_DAYS = 30
+// `session.end` writes only with at least this much of its short bound left.
+const SNAP_END_MIN_MS = 300
+const MAX_RUNS = 200
+
+type SavedMain = Pick<Main, 'model' | 'effort' | 'tokens' | 'inputTokens' | 'outputTokens' | 'costUsd' | 'isCostRestored'>
+type Snapshot = { v: typeof SNAP_VERSION; savedAt: number; agents: AgentRun[]; main: SavedMain; expanded: string[] }
+
+// Something a snapshot holds may have changed since the last write. True at
+// load, so a hot reload keeps a change from just before it; an empty session
+// writes nothing anyway.
+let isDirty = true
+// The session last checked and its check, shared by every caller. A session
+// under another id (a `/clear`, `/resume` or `/branch` in the process) is
+// checked anew.
+let checked: { id: string; done: Promise<void> } | undefined
+// Whether each session's snapshot could be read in this module copy. One that
+// could not is never written over; a new copy reads again before writing.
+const readable = new Map<string, boolean>()
+let ticks = 0
+
+const markDirty = (): void => {
+  isDirty = true
+}
+
+const STATUSES: readonly AgentStatus[] = ['running', 'done', 'failed', 'stopped', 'interrupted']
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const countOf = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined)
+const textOf = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
+const statusOf = (v: unknown): AgentStatus | undefined => STATUSES.find(s => s === v)
+
+// A run as a snapshot kept it; undefined when a field it needs is off. A stop
+// asked for in an earlier process is never carried over: the run would refuse
+// its tools when its parent resumes it.
+const savedRun = (v: unknown): AgentRun | undefined => {
+  if (!isRecord(v)) return undefined
+  const id = textOf(v.id)
+  const type = textOf(v.type)
+  const description = textOf(v.description)
+  const model = textOf(v.model)
+  const status = statusOf(v.status)
+  const startedAt = countOf(v.startedAt)
+  const contextTokens = countOf(v.contextTokens)
+  const contextMax = countOf(v.contextMax)
+  const tokens = countOf(v.tokens)
+  const costUsd = countOf(v.costUsd)
+  const steps = countOf(v.steps)
+  const round = countOf(v.round)
+  if (
+    id === undefined ||
+    type === undefined ||
+    description === undefined ||
+    model === undefined ||
+    status === undefined ||
+    startedAt === undefined ||
+    contextTokens === undefined ||
+    contextMax === undefined ||
+    tokens === undefined ||
+    costUsd === undefined ||
+    steps === undefined ||
+    round === undefined
+  )
+    return undefined
+  return {
+    id,
+    agentId: textOf(v.agentId),
+    parentAgentId: textOf(v.parentAgentId),
+    type,
+    description,
+    model,
+    effort: textOf(v.effort),
+    status,
+    startedAt,
+    endedAt: countOf(v.endedAt),
+    contextTokens,
+    contextMax,
+    tokens,
+    inputTokens: countOf(v.inputTokens),
+    outputTokens: countOf(v.outputTokens),
+    costUsd,
+    steps,
+    round,
+    stepDone: countOf(v.stepDone),
+    stepTotal: countOf(v.stepTotal),
+    stepNote: textOf(v.stepNote),
+  }
+}
+
+// What `$.store` gave back as a snapshot; undefined when any part is off, so
+// a damaged one is never shown in part.
+const snapshotOf = (v: unknown): Snapshot | undefined => {
+  if (!isRecord(v) || v.v !== SNAP_VERSION || !Array.isArray(v.agents) || v.agents.length > MAX_RUNS || !isRecord(v.main)) return undefined
+  const m = v.main
+  const savedAt = countOf(v.savedAt)
+  const tokens = countOf(m.tokens)
+  const inputTokens = countOf(m.inputTokens)
+  const outputTokens = countOf(m.outputTokens)
+  const costUsd = countOf(m.costUsd)
+  if (savedAt === undefined || tokens === undefined || inputTokens === undefined || outputTokens === undefined || costUsd === undefined) return undefined
+  const runs = v.agents.map(savedRun)
+  const agents = runs.filter((a): a is AgentRun => a !== undefined)
+  if (agents.length !== runs.length) return undefined
+  const expanded = Array.isArray(v.expanded) ? v.expanded.filter((x): x is string => typeof x === 'string').slice(-MAX_RUNS) : []
+  return {
+    v: SNAP_VERSION,
+    savedAt,
+    agents,
+    main: { model: textOf(m.model), effort: textOf(m.effort), tokens, inputTokens, outputTokens, costUsd, isCostRestored: m.isCostRestored === true ? true : undefined },
+    expanded,
+  }
+}
+
+// A run still working when its process ended did not finish there.
+const restoredRun = (a: AgentRun, at: number): AgentRun =>
+  a.status === 'running' ? { ...a, status: 'interrupted', endedAt: a.endedAt ?? at } : a
+
+// The session's snapshot; undefined when absent, damaged or unreadable. Notes
+// whether the store could be read for it.
+async function readSnapshot($: EngineInterface, id: string): Promise<Snapshot | undefined> {
+  try {
+    const v = await $.store.get(SNAP_PREFIX + id)
+    readable.set(id, true)
+    return snapshotOf(v)
+  } catch {
+    readable.set(id, false)
+    return undefined
+  }
+}
+
+// Puts the session's snapshot back, once per session and before its figures
+// move: at `session.start`, at the classic SessionStart of a `/clear`,
+// `/resume` or `/branch` in the process (no `session.start` there), and at any
+// tick, model request or write that finds the session under a new id. Atoms
+// that already belong to the session (a hot reload) are left alone. With no
+// snapshot, a session that already cost something the panel did not see shows
+// the engine's own total, marked as restored.
+async function ensureSession($: EngineInterface): Promise<void> {
+  const id = await $.session.id()
+  if (checked?.id !== id) checked = { id, done: restoreSession($, id).catch(() => undefined) }
+  return checked.done
+}
+
+async function restoreSession($: EngineInterface, id: string): Promise<void> {
+  if ((await read($, main)).sessionId === id) return
+  const snap = await readSnapshot($, id)
+  const engineCost = (await $.session.usage().catch(() => undefined))?.cost?.usd ?? 0
+  let isRestored = false
+  await update($, main, prev => {
+    if (prev.sessionId === id) return prev
+    if (snap) {
+      isRestored = true
+      // Anything counted before the snapshot came back adds to it.
+      return {
+        ...prev,
+        sessionId: id,
+        model: prev.model ?? snap.main.model,
+        effort: prev.effort ?? snap.main.effort,
+        tokens: prev.tokens + snap.main.tokens,
+        inputTokens: prev.inputTokens + snap.main.inputTokens,
+        outputTokens: prev.outputTokens + snap.main.outputTokens,
+        costUsd: prev.costUsd + snap.main.costUsd,
+        isCostRestored: snap.main.isCostRestored,
+      }
+    }
+    if (engineCost > 0 && prev.tokens === 0 && prev.costUsd === 0) return { ...prev, sessionId: id, costUsd: engineCost, isCostRestored: true }
+    return { ...prev, sessionId: id }
+  })
+  if (!isRestored || !snap) return
+  const { agents: runs, savedAt, expanded } = snap
+  await update($, agents, list => {
+    const have = new Set(list.map(a => a.id))
+    return [...runs.filter(a => !have.has(a.id)).map(a => restoredRun(a, savedAt)), ...list].slice(-MAX_RUNS)
+  })
+  await update($, panel, prev => ({ ...prev, expanded: [...new Set([...(prev.expanded ?? []), ...expanded])].slice(-MAX_RUNS) }))
+  await update($, now, prev => Math.max(prev, savedAt))
+}
+
+// Writes the snapshot when something changed; an empty session writes none.
+// `id`, the ending session's at `session.end`. Else the current session, checked
+// first, so a session under a new id has its snapshot back before any write.
+async function persist($: EngineInterface, id?: string): Promise<void> {
+  if (!isDirty) return
+  if (id === undefined) await ensureSession($)
+  const owner = id ?? (await $.session.id())
+  // Cleared before the reads: a change made while they run marks it again.
+  isDirty = false
+  const [m, list, p] = await Promise.all([read($, main), read($, agents), read($, panel)])
+  // Atoms of another session are never written under this id.
+  if (m.sessionId !== undefined && m.sessionId !== owner) return
+  if (!readable.has(owner)) await readSnapshot($, owner)
+  if (readable.get(owner) !== true) return
+  if (list.length === 0 && m.tokens === 0 && !m.isCostRestored) return
+  const snap: Snapshot = {
+    v: SNAP_VERSION,
+    savedAt: await $.clock.now(),
+    agents: list,
+    main: { model: m.model, effort: m.effort, tokens: m.tokens, inputTokens: m.inputTokens, outputTokens: m.outputTokens, costUsd: m.costUsd, isCostRestored: m.isCostRestored },
+    expanded: p.expanded ?? [],
+  }
+  try {
+    await $.store.set(SNAP_PREFIX + owner, snap)
+  } catch {
+    // Most likely the store is full: the next tick tries again after the oldest go.
+    isDirty = true
+    if (id === undefined) await evict($)
+  }
+}
+
+// Drops the oldest snapshots past SNAP_MAX_COUNT or SNAP_MAX_BYTES (characters
+// of JSON, close enough to bytes for the margin under 4 MiB), and those older
+// than `cleanupPeriodDays`. One that cannot be read counts as the oldest.
+async function evict($: EngineInterface): Promise<void> {
+  const days = await $.settings.read({ key: 'cleanupPeriodDays' }).catch(() => undefined)
+  const maxAgeMs = (typeof days === 'number' && days > 0 ? days : SNAP_DEFAULT_DAYS) * 86_400_000
+  const at = await $.clock.now()
+  const keys = (await $.store.keys()).filter(k => k.startsWith(SNAP_PREFIX))
+  const found = await Promise.all(
+    keys.map(async key => {
+      const v = await $.store.get(key).catch(() => undefined)
+      return { key, savedAt: (isRecord(v) ? countOf(v.savedAt) : undefined) ?? 0, bytes: JSON.stringify(v ?? null).length }
+    }),
+  )
+  found.sort((a, b) => b.savedAt - a.savedAt)
+  let bytes = 0
+  for (const [i, s] of found.entries()) {
+    bytes += s.bytes
+    if (i >= SNAP_MAX_COUNT || bytes > SNAP_MAX_BYTES || at - s.savedAt > maxAgeMs) await $.store.delete(s.key).catch(() => undefined)
+  }
+}
 
 // What a run stopped from the panel answers to the agent that spawned it.
 const STOP_ANSWER = 'Stopped by the person from the Mission Control panel before finishing.'
@@ -1123,15 +1382,19 @@ const FOLD_KEY = 'fold-'
 const SLOT_KEY = 'slot-'
 
 // Marks a running run to stop; a run that already ended is left alone.
-const requestStop = ($: EngineInterface, id: string) =>
-  update($, agents, rows => rows.map(x => (x.id === id && x.status === 'running' ? { ...x, isStopRequested: true } : x)))
+const requestStop = async ($: EngineInterface, id: string): Promise<void> => {
+  await update($, agents, rows => rows.map(x => (x.id === id && x.status === 'running' ? { ...x, isStopRequested: true } : x)))
+  markDirty()
+}
 
 // Unfolds a finished run, or folds it back.
-const toggleRun = ($: EngineInterface, id: string) =>
-  update($, panel, prev => {
+const toggleRun = async ($: EngineInterface, id: string): Promise<void> => {
+  await update($, panel, prev => {
     const open = prev.expanded ?? []
     return { ...prev, expanded: open.includes(id) ? open.filter(x => x !== id) : [...open, id].slice(-200) }
   })
+  markDirty()
+}
 
 // The desktop's row Buttons, kept from one drawing to the next. The host
 // gives a Button a new handle for every new element, and drops the old handle
@@ -1148,6 +1411,10 @@ export const register: Register = on => {
     const started = await next(e)
     // Prices load beside the rest; until they do, the built-in PRICES count.
     void loadPrices($).catch(() => undefined)
+    // The session's snapshot comes back before anything adds to its figures;
+    // old snapshots go beside the rest.
+    await ensureSession($).catch(() => undefined)
+    void evict($).catch(() => undefined)
     await refreshEnv($).catch(() => undefined)
     const usage = await $.session.usage()
     // The model before the first response; each request names it from then on.
@@ -1174,9 +1441,14 @@ export const register: Register = on => {
       description: 'Show or hide Mission Control: the session and its subagents, with model, context, cost and time',
     })
 
-    // Ticks the running agents' clocks; quiet when nothing runs.
+    // Ticks the running agents' clocks; quiet when nothing runs. Every few
+    // ticks it writes the snapshot if something changed, and it checks a
+    // session that started with no `session.start` (after a `/clear`).
     $.clock.every(1000, () => {
       void (async () => {
+        await ensureSession($).catch(() => undefined)
+        ticks = (ticks + 1) % SNAP_EVERY_TICKS
+        if (ticks === 0) await persist($).catch(() => undefined)
         const list = await read($, agents)
         if (!list.some(a => a.status === 'running')) return
         const at = await $.clock.now()
@@ -1223,6 +1495,7 @@ export const register: Register = on => {
         return { ...a, stepTotal: total, stepDone: total ? Math.min(total, done) : done, stepNote: input.note?.trim() || undefined }
       }),
     )
+    markDirty()
     return { result: 'ok' }
   })
 
@@ -1253,6 +1526,7 @@ export const register: Register = on => {
       }
       return [...list.filter(a => a.id !== run.id), run].slice(-200)
     })
+    markDirty()
     await update($, now, () => at)
     return started
   })
@@ -1265,6 +1539,8 @@ export const register: Register = on => {
     if (e.agentId && (await isStopRequested($, e.agentId))) {
       return { turnId: e.turnId, index: e.index, answer: STOP_ANSWER, toolUses: [], stopReason: 'end_turn', usage: null }
     }
+    // Before the request, so the engine's cost total holds none of it yet.
+    await ensureSession($).catch(() => undefined)
     const result = yield* next(e)
     const agentId = e.agentId
     const usage = result.usage
@@ -1281,6 +1557,7 @@ export const register: Register = on => {
         outputTokens: prev.outputTokens + (usage.output_tokens || 0),
         costUsd: prev.costUsd + costOf(model, usage),
       }))
+      markDirty()
       return result
     }
     await update($, agents, list =>
@@ -1308,6 +1585,7 @@ export const register: Register = on => {
             },
       ),
     )
+    markDirty()
     return result
   })
 
@@ -1352,9 +1630,29 @@ export const register: Register = on => {
           }
         }),
       )
+      markDirty()
       await update($, now, () => at)
     }
+    // A turn's end is a good moment to keep what it added.
+    await persist($).catch(() => undefined)
     return next(e)
+  })
+
+  // The ending session's figures are written under its own id before the
+  // process ends or goes on under another (`/clear`, a resume). One write, and
+  // only with time left: the whole chain shares one short bound.
+  on('session.end', async ($, e, next) => {
+    if (next.budget.remainingMs >= SNAP_END_MIN_MS) await persist($, e.sessionId).catch(() => undefined)
+    return next(e)
+  })
+
+  // A `/clear`, `/resume` or `/branch` inside the process raises no
+  // `session.start`, only the classic SessionStart, once the engine has reset
+  // `$.state`: the new session's snapshot comes back here.
+  on('classic.SessionStart', async ($, e, next) => {
+    const result = await next(e)
+    if (e.source !== 'startup') await ensureSession($).catch(() => undefined)
+    return result
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -1499,7 +1797,7 @@ export const register: Register = on => {
             <Text bold wrap="truncate-end">
               {a.description || a.type}
             </Text>
-            <Text color={a.status === 'failed' ? 'red' : a.status === 'done' ? 'green' : a.status === 'stopped' ? 'gray' : color}>{STATUS_GLYPH[a.status]}</Text>
+            <Text color={a.status === 'failed' ? 'red' : a.status === 'done' ? 'green' : a.status === 'stopped' || a.status === 'interrupted' ? 'gray' : color}>{STATUS_GLYPH[a.status]}</Text>
           </Box>
           <Text dimColor wrap="truncate-end">
             {cont}
