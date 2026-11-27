@@ -282,11 +282,20 @@ const storedTable = (v: unknown): PriceTable | undefined => {
   return checkedAt >= PRICES_CHECKED_AT && isValidTable(out) ? { checkedAt, rows: out } : undefined
 }
 
+// The store's read of the last valid fetch: a rebuild from the transcripts
+// waits for it, so a model PRICES lacks is not priced from PRICES.
+let storedRead: Promise<void> = Promise.resolve()
+
+async function loadStoredPrices($: EngineInterface): Promise<void> {
+  const stored = storedTable(await $.store.get(PRICE_STORE_KEY).catch(() => undefined))
+  if (stored) fetchedPrices = stored
+}
+
 // The last valid fetch from the store, then the page itself. A store or a
 // fetch that fails, or does not check out, changes nothing. Never awaited by the panel.
 async function loadPrices($: EngineInterface): Promise<void> {
-  const stored = storedTable(await $.store.get(PRICE_STORE_KEY).catch(() => undefined))
-  if (stored) fetchedPrices = stored
+  storedRead = loadStoredPrices($)
+  await storedRead
   const r = await $.http.fetch(PRICE_URL, { headers: { accept: 'text/markdown' } })
   if (!r.ok || !(r.headers['content-type'] ?? '').startsWith('text/')) return
   const table = tableOfPage(r.text, await $.clock.now())
@@ -1284,7 +1293,9 @@ async function readSnapshot($: EngineInterface, id: string): Promise<Snapshot | 
 // tick, model request or write that finds the session under a new id. Atoms
 // that already belong to the session (a hot reload) are left alone. With no
 // snapshot, a session that already cost something the panel did not see shows
-// the engine's own total, marked as restored.
+// the engine's own total, marked as restored. A session with no snapshot, or
+// one still marked restored, is then rebuilt from its transcript files beside
+// the rest (rebuildSession).
 async function ensureSession($: EngineInterface): Promise<void> {
   const id = await $.session.id()
   if (checked?.id !== id) checked = { id, done: restoreSession($, id).catch(() => undefined) }
@@ -1295,11 +1306,17 @@ async function restoreSession($: EngineInterface, id: string): Promise<void> {
   if ((await read($, main)).sessionId === id) return
   const snap = await readSnapshot($, id)
   const engineCost = (await $.session.usage().catch(() => undefined))?.cost?.usd ?? 0
+  // No request of this process has run yet: the transcript holds all before it.
+  const cutAt = await $.clock.now()
   let isRestored = false
+  // What the figures took from outside the transcript files; absent: no rebuild.
+  let base: Figures | undefined
   await update($, main, prev => {
+    base = undefined
     if (prev.sessionId === id) return prev
     if (snap) {
       isRestored = true
+      if (snap.main.isCostRestored) base = snap.main
       // Anything counted before the snapshot came back adds to it.
       return {
         ...prev,
@@ -1313,9 +1330,12 @@ async function restoreSession($: EngineInterface, id: string): Promise<void> {
         isCostRestored: snap.main.isCostRestored,
       }
     }
-    if (engineCost > 0 && prev.tokens === 0 && prev.costUsd === 0) return { ...prev, sessionId: id, costUsd: engineCost, isCostRestored: true }
+    const isEstimate = engineCost > 0 && prev.tokens === 0 && prev.costUsd === 0
+    base = { ...NO_FIGURES, costUsd: isEstimate ? engineCost : 0 }
+    if (isEstimate) return { ...prev, sessionId: id, costUsd: engineCost, isCostRestored: true }
     return { ...prev, sessionId: id }
   })
+  if (base) void rebuildSession($, id, base, cutAt).catch(() => undefined)
   if (!isRestored || !snap) return
   const { agents: runs, savedAt, expanded } = snap
   await update($, agents, list => {
@@ -1377,6 +1397,356 @@ async function evict($: EngineInterface): Promise<void> {
     bytes += s.bytes
     if (i >= SNAP_MAX_COUNT || bytes > SNAP_MAX_BYTES || at - s.savedAt > maxAgeMs) await $.store.delete(s.key).catch(() => undefined)
   }
+}
+
+// ---------------------------------------------------------------------------
+// The panel rebuilt from the transcript files. A session with no snapshot (a
+// fork, or one from before snapshots) or one still marked restored is read
+// back from Claude Code's own files: the main transcript and, beside it,
+// `subagents/agent-<id>.jsonl` with its `.meta.json`. Those files are Claude
+// Code's, not part of the mod API, so every field is checked and the rebuild
+// lands whole or not at all: on any surprise the panel keeps what it had.
+// Only rows from before the session was restored count; the live hooks count
+// the rest. What leaves the files: titles, types, model ids, times and counts.
+
+// `$.fs.read` answers at most 4 MiB at a time.
+const REBUILD_CHUNK = 4 * 1024 * 1024
+// The largest session seen on disk ran to 147 MB in 82 files, read in 0.4 s.
+const REBUILD_MAX_BYTES = 256 * 1024 * 1024
+const REBUILD_MAX_MS = 10_000
+// A meta file runs near 400 bytes.
+const META_MAX_BYTES = 64 * 1024
+// A title read from a file, not handed over by the engine, is cut to this.
+const TITLE_MAX = 200
+// No response counts more tokens of one kind than this.
+const USAGE_MAX = 10_000_000
+const AGENT_FILE = /^agent-([A-Za-z0-9_-]{1,64})\.jsonl$/
+const AGENT_ID = /^[A-Za-z0-9_-]{1,64}$/
+const SESSION_ID = /^[0-9a-f-]{36}$/
+// A tool result's id, outside any quoted text (that one has its quotes escaped).
+const ANSWERED = /"tool_use_id":"(toolu_[A-Za-z0-9_-]{1,64})"/g
+const NOTICE = /<task-id>([A-Za-z0-9_-]{1,64})<\/task-id>[\s\S]*?<status>([a-z_]{1,20})<\/status>/g
+const NOTICE_ENDS = new Map<string, AgentStatus>([
+  ['completed', 'done'],
+  ['failed', 'failed'],
+  ['killed', 'failed'],
+  ['stopped', 'stopped'],
+])
+
+type Figures = Pick<Main, 'tokens' | 'inputTokens' | 'outputTokens' | 'costUsd'>
+const NO_FIGURES: Figures = { tokens: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 }
+
+/** One model request as a transcript kept it. */
+type Request = { readonly model: string; readonly usage: Usage; readonly effort?: string; readonly at: number }
+/** One file's requests by request id, and for a subagent its first row's time and session. */
+type Thread = { readonly requests: Map<string, Request>; firstAt?: number; originId?: string }
+/** How a run ended, as a task notification said it. */
+type Notice = { readonly agentId: string; readonly status: AgentStatus; readonly at: number }
+/** What every file read so far said of the runs. */
+type Seen = { readonly notices: Notice[]; readonly answered: Set<string> }
+type Meta = {
+  readonly type: string
+  readonly description: string
+  readonly parentAgentId?: string
+  readonly model?: string
+  readonly effort?: string
+  readonly toolUseId?: string
+  readonly isFinished: boolean
+  readonly isStoppedByUser: boolean
+}
+type History = { readonly main: Figures & { readonly model?: string; readonly requests: number }; readonly runs: AgentRun[] }
+
+// Sessions rebuilt in this module copy: each lands once.
+const rebuilt = new Set<string>()
+// A rebuild that found no transcript yet (a fork's is written only after its
+// start) tries again when the main thread ends a turn, until it finds one.
+let waiting: { readonly id: string; readonly base: Figures; readonly cutAt: number } | undefined
+const NO_TRANSCRIPT = 'no-transcript'
+
+const tokenCount = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= USAGE_MAX ? v : undefined
+
+const timeOf = (v: unknown): number | undefined => {
+  const at = typeof v === 'string' ? Date.parse(v) : Number.NaN
+  return Number.isFinite(at) ? at : undefined
+}
+
+const parsed = (line: string): Record<string, unknown> | undefined => {
+  try {
+    const v: unknown = JSON.parse(line)
+    return isRecord(v) ? v : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// A response's usage as the transcript keeps it; undefined when a count is off.
+const usageOf = (v: unknown): Usage | undefined => {
+  if (!isRecord(v)) return undefined
+  const input = tokenCount(v.input_tokens)
+  const output = tokenCount(v.output_tokens)
+  const reads = tokenCount(v.cache_read_input_tokens ?? 0)
+  const writes = tokenCount(v.cache_creation_input_tokens ?? 0)
+  const hourly = isRecord(v.cache_creation) ? (v.cache_creation.ephemeral_1h_input_tokens ?? undefined) : undefined
+  const hour = hourly === undefined ? undefined : tokenCount(hourly)
+  if (input === undefined || output === undefined || reads === undefined || writes === undefined || (hourly !== undefined && hour === undefined)) return undefined
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    cache_read_input_tokens: reads,
+    cache_creation_input_tokens: writes,
+    ...(hour === undefined ? {} : { ephemeral_1h_input_tokens: hour }),
+  }
+}
+
+// An assistant row into the thread. One response is kept in several rows, the
+// last with the final counts, so rows share their request's id. False when a
+// row is off; rows after the cut, of a side chain, or of an API error are left out.
+const addRequest = (row: Record<string, unknown>, thread: Thread, cutAt: number, isMain: boolean): boolean => {
+  if (row.type !== 'assistant') return true
+  const at = timeOf(row.timestamp)
+  if (at === undefined) return false
+  if (at >= cutAt || (isMain && row.isSidechain === true) || row.isApiErrorMessage === true) return true
+  const message = row.message
+  if (!isRecord(message)) return false
+  const model = textOf(message.model)
+  if (model === undefined) return false
+  if (model === '<synthetic>') return true
+  const usage = usageOf(message.usage)
+  const key = textOf(row.requestId) ?? textOf(message.id)
+  if (!usage || key === undefined) return false
+  thread.requests.set(key, { model, usage, effort: textOf(row.effort), at })
+  return true
+}
+
+// Task notifications, from the queued prompt or from the user row that
+// delivered it: which run and how it ended. Their other text is left there.
+const addNotices = (row: Record<string, unknown>, seen: Seen, cutAt: number): void => {
+  const isQueued = row.type === 'queue-operation' && row.operation === 'enqueue'
+  const isDelivered = row.type === 'user' && isRecord(row.origin) && row.origin.kind === 'task-notification'
+  const text = isQueued ? textOf(row.content) : isDelivered && isRecord(row.message) ? textOf(row.message.content) : undefined
+  const at = timeOf(row.timestamp)
+  if (text === undefined || at === undefined || at >= cutAt || (isQueued && !text.startsWith('<task-notification>'))) return
+  for (const [, agentId, word] of text.matchAll(NOTICE)) {
+    const status = NOTICE_ENDS.get(word ?? '')
+    if (agentId && status) seen.notices.push({ agentId, status, at })
+  }
+}
+
+// Reads `path` up to `size` bytes, a range at a time, handing each whole line
+// to `onLine`; the last is marked when no newline ends it (a write cut short).
+// False when the time runs out or `onLine` refuses a line.
+async function readLines(
+  $: EngineInterface,
+  path: string,
+  size: number,
+  until: number,
+  onLine: (line: string, isLast: boolean) => boolean,
+): Promise<boolean> {
+  let carry = ''
+  for (let offset = 0; offset < size; offset += REBUILD_CHUNK) {
+    if ((await $.clock.now()) > until) return false
+    const text = await $.fs.read(path, { offset, length: Math.min(REBUILD_CHUNK, size - offset) })
+    const lines = (carry + text).split('\n')
+    carry = lines.pop() ?? ''
+    if (!lines.every(line => onLine(line, false))) return false
+  }
+  return carry === '' || onLine(carry, true)
+}
+
+// One transcript file: its requests, and what it says of the runs into `seen`.
+// Only lines that can matter are parsed. `agentId` names a subagent's file,
+// whose first row gives its start and the session that wrote it.
+async function readThread(
+  $: EngineInterface,
+  file: { path: string; size: number; agentId?: string },
+  cutAt: number,
+  until: number,
+  seen: Seen,
+): Promise<Thread | undefined> {
+  const thread: Thread = { requests: new Map() }
+  let isFirst = file.agentId !== undefined
+  const isRead = await readLines($, file.path, file.size, until, (line, isLast) => {
+    const isStart = isFirst
+    isFirst = false
+    if (line.includes('"type":"user"')) for (const [, id] of line.matchAll(ANSWERED)) if (id) seen.answered.add(id)
+    const isRequest = line.includes('"type":"assistant"')
+    const isNotice = line.includes('<task-notification>')
+    if (!isStart && !isRequest && !isNotice) return true
+    const row = parsed(line)
+    if (!row) return isLast
+    if (isStart) {
+      thread.firstAt = timeOf(row.timestamp)
+      thread.originId = textOf(row.sessionId)
+      if (thread.firstAt === undefined || (row.agentId !== undefined && row.agentId !== file.agentId)) return false
+    }
+    if (isNotice) addNotices(row, seen, cutAt)
+    return isRequest ? addRequest(row, thread, cutAt, file.agentId === undefined) : true
+  })
+  return isRead ? thread : undefined
+}
+
+// A subagent's meta file; undefined when it is not one.
+const metaOf = (v: unknown): Meta | undefined => {
+  if (!isRecord(v)) return undefined
+  const type = textOf(v.agentType)
+  const parentAgentId = textOf(v.parentAgentId)
+  if (!type || (v.parentAgentId !== undefined && (parentAgentId === undefined || !AGENT_ID.test(parentAgentId)))) return undefined
+  return {
+    type,
+    description: (textOf(v.description) ?? '').slice(0, TITLE_MAX),
+    parentAgentId,
+    model: textOf(v.model),
+    effort: textOf(v.effort),
+    toolUseId: textOf(v.toolUseId),
+    isFinished: v.finished === true,
+    isStoppedByUser: v.stoppedByUser === true,
+  }
+}
+
+async function readMeta($: EngineInterface, path: string): Promise<Meta | undefined> {
+  return metaOf(parsed(await $.fs.read(path, { length: META_MAX_BYTES })))
+}
+
+// How a run ended: its last notification; else its meta; else a result for
+// its tool call; else it was cut off with its process.
+const endOf = (agentId: string, meta: Meta, ends: ReadonlyMap<string, AgentStatus>, answered: ReadonlySet<string>): AgentStatus =>
+  ends.get(agentId) ??
+  (meta.isStoppedByUser
+    ? 'stopped'
+    : meta.isFinished || (meta.toolUseId !== undefined && answered.has(meta.toolUseId))
+      ? 'done'
+      : 'interrupted')
+
+// A thread's sums, as the live hooks add them, and its last request.
+const figuresOf = (thread: Thread): Figures & { last?: Request } => {
+  const all = [...thread.requests.values()]
+  return {
+    tokens: all.reduce((s, r) => s + inputOf(r.usage) + r.usage.output_tokens, 0),
+    inputTokens: all.reduce((s, r) => s + inputOf(r.usage), 0),
+    outputTokens: all.reduce((s, r) => s + r.usage.output_tokens, 0),
+    costUsd: all.reduce((s, r) => s + costOf(r.model, r.usage), 0),
+    last: all.reduce<Request | undefined>((l, r) => (l === undefined || r.at >= l.at ? r : l), undefined),
+  }
+}
+
+const runOf = (agentId: string, meta: Meta, thread: Thread, status: AgentStatus, startedAt: number): AgentRun => {
+  const { last, ...sums } = figuresOf(thread)
+  const model = last?.model ?? meta.model ?? ''
+  return {
+    id: agentId,
+    agentId,
+    parentAgentId: meta.parentAgentId,
+    type: meta.type,
+    description: meta.description,
+    model,
+    effort: last?.effort ?? meta.effort,
+    status,
+    startedAt,
+    endedAt: last?.at ?? startedAt,
+    contextTokens: last ? inputOf(last.usage) + last.usage.output_tokens : 0,
+    contextMax: windowOf(model),
+    ...sums,
+    steps: thread.requests.size,
+    round: 1,
+  }
+}
+
+// Every file of the session as it stood at `cutAt`; undefined on any surprise.
+// A run whose own meta was not copied (a fork made in the desktop app) takes
+// the one its first row's session kept. Runs born after the cut are the live
+// hooks'; past MAX_RUNS the newest are kept, as in the live list.
+async function readHistory($: EngineInterface, id: string, cutAt: number): Promise<History | typeof NO_TRANSCRIPT | undefined> {
+  const { transcriptPath: path } = await $.session.info()
+  const name = `${id}.jsonl`
+  if (!path.endsWith(`/${name}`)) return undefined
+  if (!(await $.fs.exists(path))) return NO_TRANSCRIPT
+  const size = (await $.fs.stat(path)).size
+  if (size === 0) return NO_TRANSCRIPT
+  const project = path.slice(0, -name.length - 1)
+  const dir = `${project}/${id}/subagents`
+  const entries = (await $.fs.exists(dir)) ? await $.fs.list(dir) : []
+  const names = new Set(entries.map(e => e.name))
+  const files = entries
+    .flatMap(e => {
+      const agentId = e.kind === 'file' ? AGENT_FILE.exec(e.name)?.[1] : undefined
+      return agentId ? [{ agentId, path: `${dir}/${e.name}`, size: e.size, mtimeMs: e.mtimeMs }] : []
+    })
+    .sort((a, b) => a.mtimeMs - b.mtimeMs)
+    .slice(-MAX_RUNS)
+  if (files.reduce((sum, f) => sum + f.size, size) > REBUILD_MAX_BYTES) return undefined
+
+  const until = (await $.clock.now()) + REBUILD_MAX_MS
+  const seen: Seen = { notices: [], answered: new Set() }
+  const mainThread = await readThread($, { path, size }, cutAt, until, seen)
+  if (!mainThread) return undefined
+  const found: { agentId: string; meta: Meta; thread: Thread; startedAt: number }[] = []
+  for (const f of files) {
+    const thread = await readThread($, f, cutAt, until, seen)
+    if (!thread || thread.firstAt === undefined) return undefined
+    if (thread.firstAt >= cutAt) continue
+    const origin = thread.originId
+    const metaPath = names.has(`agent-${f.agentId}.meta.json`)
+      ? `${dir}/agent-${f.agentId}.meta.json`
+      : origin !== undefined && origin !== id && SESSION_ID.test(origin)
+        ? `${project}/${origin}/subagents/agent-${f.agentId}.meta.json`
+        : undefined
+    const meta = metaPath === undefined ? undefined : await readMeta($, metaPath)
+    if (!meta) return undefined
+    found.push({ agentId: f.agentId, meta, thread, startedAt: thread.firstAt })
+  }
+
+  // A nested run's notification sits in its parent's file: ends are known
+  // once every file is read. The last one before the cut wins.
+  const ends = new Map([...seen.notices].sort((a, b) => a.at - b.at).map(n => [n.agentId, n.status]))
+  const ordered = found
+    .map(f => runOf(f.agentId, f.meta, f.thread, endOf(f.agentId, f.meta, ends, seen.answered), f.startedAt))
+    .sort((a, b) => a.startedAt - b.startedAt)
+  const runs = ordered.map((a, i) => ({
+    ...a,
+    round: 1 + ordered.slice(0, i).filter(b => a.description !== '' && norm(b.description) === norm(a.description)).length,
+  }))
+  const { last, ...sums } = figuresOf(mainThread)
+  return { main: { ...sums, model: last?.model, requests: mainThread.requests.size }, runs }
+}
+
+// Rebuilds the session and puts it in place of what came from outside
+// (`base`: the engine's total, or a snapshot still marked restored), keeping
+// what the live hooks added since. Runs first: a snapshot written between
+// the two writes keeps the runs and its mark, and the next resume completes
+// it without doubles. A rebuild that does not check out is tried again at
+// the next resume, as long as the mark stays.
+async function rebuildSession($: EngineInterface, id: string, base: Figures, cutAt: number): Promise<void> {
+  await storedRead
+  const history = await readHistory($, id, cutAt)
+  if (history === NO_TRANSCRIPT) {
+    waiting = { id, base, cutAt }
+    return
+  }
+  if (!history || (history.main.requests === 0 && history.runs.length === 0)) return
+  // An estimate with no request behind it: a file the rebuild cannot read.
+  if (base.costUsd > 0 && history.main.requests === 0) return
+  if ((await read($, main)).sessionId !== id || rebuilt.has(id)) return
+  rebuilt.add(id)
+  await update($, agents, list => {
+    const have = new Set(list.flatMap(a => (a.agentId ? [a.id, a.agentId] : [a.id])))
+    return [...history.runs.filter(a => !have.has(a.id)), ...list].slice(-MAX_RUNS)
+  })
+  const more = (is: number, was: number): number => Math.max(0, is - was)
+  await update($, main, prev =>
+    prev.sessionId !== id
+      ? prev
+      : {
+          ...prev,
+          model: prev.model ?? history.main.model,
+          tokens: history.main.tokens + more(prev.tokens, base.tokens),
+          inputTokens: history.main.inputTokens + more(prev.inputTokens, base.inputTokens),
+          outputTokens: history.main.outputTokens + more(prev.outputTokens, base.outputTokens),
+          costUsd: history.main.costUsd + more(prev.costUsd, base.costUsd),
+          isCostRestored: undefined,
+        },
+  )
+  markDirty()
 }
 
 // What a run stopped from the panel answers to the agent that spawned it.
@@ -1615,6 +1985,12 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const agentId = e.agentId
     if (!agentId) await refreshEnv($).catch(() => undefined)
+    // The transcript a rebuild did not find at the start exists by now.
+    const retry = waiting
+    if (!agentId && retry) {
+      waiting = undefined
+      if ((await $.session.id().catch(() => undefined)) === retry.id) void rebuildSession($, retry.id, retry.base, retry.cutAt).catch(() => undefined)
+    }
     if (agentId) {
       const at = await $.clock.now()
       await update($, agents, list =>

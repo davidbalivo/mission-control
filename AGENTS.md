@@ -33,7 +33,23 @@ Bumps:
 - Write: only when something changed (`markDirty` after every write to `agents`, `main` or `expanded`; `isDirty` starts true for hot reloads), every `SNAP_EVERY_TICKS` ticks of the clock, at each `turn.complete` and in `session.end` with `e.sessionId` while `next.budget` has `SNAP_END_MIN_MS` left. `isDirty` is cleared before the reads. An empty session writes nothing. A write never goes under an id other than `main.sessionId`.
 - Restore: `ensureSession`, keyed by `$.session.id()`, so a new id is always checked anew. Called at `session.start`, at `classic.SessionStart` with a source other than `startup` (`/clear`, `/resume` and `/branch` in the process raise no `session.start` and reset `$.state`), at each tick, before each model request and before each write. Atoms whose `main.sessionId` already matches are left alone (hot reload). Runs left `running` become `interrupted`; `isStopRequested` is never restored.
 - Read checks: whole snapshot or nothing, as for prices. Each module copy reads a session's key before its first write; a read that fails blocks writes for that id.
-- No snapshot and engine cost > 0 (fork, older session): `main.costUsd` = `$.session.usage().cost.usd`, `isCostRestored`, drawn with `~`.
+- No snapshot and engine cost > 0 (fork, older session): `main.costUsd` = `$.session.usage().cost.usd`, `isCostRestored`, drawn with `~` until the rebuild below replaces it.
 - Eviction: at session start and after a failed write, oldest first, past `SNAP_MAX_COUNT`, `SNAP_MAX_BYTES` or `cleanupPeriodDays`. Never in `session.end`.
+- An organization's policy plugin may answer `classic.SessionStart` before this one, which then never sees it (seen with `cc-plugin-sec-default`). The next tick restores the session within a second.
 - Known limit: the same session open in two processes. Both restore one snapshot and the last write wins.
 - Tests: `tests/resume.test.ts`. The in-process session switch fakes `$.state` (`heldState`) to reset it as the engine does.
+
+## Rebuild from transcripts
+
+- Why: a session with no snapshot (fork, session from before 0.8.0) or a snapshot still marked `isCostRestored` shows only the engine's `~` total. Its figures come back from Claude Code's own files.
+- Files: `$.session.info().transcriptPath` (`<project>/<id>.jsonl`) and `<project>/<id>/subagents/agent-<agentId>.jsonl` with `agent-<agentId>.meta.json`. A run with no own meta (desktop fork) takes `<project>/<sessionId of its first row>/subagents/agent-<agentId>.meta.json`. Workflow runs (`subagents/workflows/`) are left out, as live.
+- Trigger: in `restoreSession`, no snapshot, or a snapshot with `isCostRestored`. No dependence on the engine's cost. Started with `void`, never awaited by `session.start`, ticks or the pane. No transcript yet (a fork's is written after its start): tried again at each end of a main-thread turn (`waiting`) until one is found.
+- Cut: `cutAt` = `$.clock.now()` before any request of the process. Rows at or after it are the live hooks'. Runs whose first row is after it are skipped.
+- Apply: only while `main.sessionId` is the rebuilt id and the id is not in `rebuilt` (module set). Runs first (skip any whose `id` or `agentId` is listed), then `main` = rebuilt + (current − `base`), `base` being what came from outside (engine total or the marked snapshot), and `isCostRestored` cleared.
+- Requests: `type: assistant` rows, deduplicated by `requestId` (else `message.id`), last row wins. Left out: `isSidechain` in the main file, `isApiErrorMessage`, model `<synthetic>`. Usage counts: integers 0 to 10M; `ephemeral_1h` clamped to the cache writes.
+- How a run ended: last task notification before the cut (`user` rows with `origin.kind` `task-notification`, and `queue-operation` `enqueue` rows; by timestamp): completed → done, failed or killed → failed, stopped → stopped. Else `stoppedByUser` → stopped, `finished` → done, a `tool_result` for the meta's `toolUseId` → done. Else interrupted. Never running.
+- Whole or nothing: any refused call, unreadable line (except a last line with no newline), bad usage or timestamp, missing meta or wrong `agentId` → nothing changes. A marked session then tries again at each resume.
+- Limits: 4 MiB ranges, 256 MiB per session (checked from sizes before reading), 10 s by `$.clock.now()` between reads, the 200 newest runs by `mtimeMs`, meta 64 KiB, title 200 characters.
+- Privacy: out of the files come titles, types, model ids, effort, ids, times and counts. Notification text yields its id and status only. Nothing goes to the model or the network.
+- Prices: waits for the stored price table (`storedRead`), not for the page.
+- Tests: `tests/resume.test.ts`, the `transcripts` helper fakes `session.info` and `fs.*`, cutting reads by bytes.

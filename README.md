@@ -21,7 +21,9 @@ A Claude Code mod that shows your session and its subagents in a live side panel
 The panel keeps each session's figures on disk and shows them again when you resume that conversation.
 
 - Subagents that were still running when the session closed come back as "interrupted".
-- A fork, or a session from before version 0.8.0, has no saved figures. Its main thread then shows Claude Code's own cost total with a `~` in front (`~$3.25`): an estimate that also includes the subagents of that time.
+- A fork, or a session from before version 0.8.0, has no saved figures. The panel rebuilds them from Claude Code's own transcript files: the main thread's tokens and cost, and each subagent with its title, type, model, effort, how it ended, times, tokens and cost. While it reads, and whenever those files cannot be read whole and consistent, the main thread shows Claude Code's own cost total with a `~` in front (`~$3.25`): an estimate that also includes the subagents of that time. A session still showing `~` tries again the next time you resume it.
+- Those transcript files are internal to Claude Code and may change. The rebuild only reads them, takes titles and figures, and sends nothing anywhere.
+- A fork made in the desktop app carries the origin's history up to the fork point, its subagents included. A fork made with `--fork-session` carries the origin's main thread but not its subagents, so their rows and costs are missing.
 - Up to 200 sessions are kept, about 1.5 MB in all, and none older than Claude Code's `cleanupPeriodDays` (30 days by default). The oldest go first.
 - What is kept: the figures, plus each subagent's title and step note, in plain text, in the plugin's store under `~/.claude/plugins/store/`. One store for all projects on the machine.
 - The same conversation open in two windows at once: each writes over the other, and the last one to write wins.

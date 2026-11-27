@@ -310,3 +310,508 @@ test('old snapshots past the limit go first', async ($, on) => {
   expect(store.has('session:old204')).toBe(true)
   expect(store.has('prices')).toBe(true)
 })
+
+// ---------------------------------------------------------------------------
+// The panel rebuilt from the transcript files.
+
+const PROJECT = '/home/me/.claude/projects/-home-me-repo'
+const MAIN = `${PROJECT}/${SESSION}.jsonl`
+const SUBS = `${PROJECT}/${SESSION}/subagents`
+const ORIGIN = '0a1b2c3d-0000-4000-8000-00000000abcd'
+const MIB4 = 4 * 1024 * 1024
+
+type Files = {
+  /** Every call on the files and the session's info, in order: `read <path> <offset>`, `stat <path>`, ... */
+  calls: string[]
+  reads: () => string[]
+  /** Lets the held first read answer. */
+  release: () => void
+  /** Writes a file after the start, as the engine writes a fork's transcript. */
+  write: (path: string, text: string) => void
+}
+
+// Claude Code's files beneath the plugin, from `tree` (path → text), cut by
+// bytes as the engine cuts them. `sizes` overrides a file's size; `hold`
+// keeps the first read until `release`; `refuse` refuses one kind of call.
+const transcripts = (
+  on: On,
+  tree: Record<string, string>,
+  options: { sizes?: Record<string, number>; hold?: boolean; refuse?: 'session.info' | 'fs.list' } = {},
+): Files => {
+  const calls: string[] = []
+  const bytes = new Map(Object.entries(tree).map(([path, text]) => [path, new TextEncoder().encode(text)]))
+  const paths = (): string[] => [...bytes.keys()]
+  let release = (): void => undefined
+  let gate: Promise<void> | undefined = options.hold ? new Promise<void>(r => (release = r)) : undefined
+  const sizeOf = (path: string): number => options.sizes?.[path] ?? bytes.get(path)?.length ?? 0
+  on('session.info', () => {
+    calls.push('session.info')
+    return options.refuse === 'session.info' ? { deny: 'refused' } : ({ value: { transcriptPath: MAIN } } as never)
+  })
+  on('fs.exists', (_, e) => {
+    calls.push(`exists ${e.path}`)
+    return { value: bytes.has(e.path) || paths().some(p => p.startsWith(`${e.path}/`)) }
+  })
+  on('fs.stat', (_, e) => {
+    calls.push(`stat ${e.path}`)
+    return bytes.has(e.path) ? ({ value: { kind: 'file', size: sizeOf(e.path), mtimeMs: 0, isLink: false } } as never) : { deny: 'ENOENT' }
+  })
+  on('fs.list', (_, e) => {
+    calls.push(`list ${e.path}`)
+    if (options.refuse === 'fs.list') return { deny: 'refused' }
+    const inside = paths().filter(p => p.startsWith(`${e.path}/`) && !p.slice(e.path.length + 1).includes('/'))
+    return { value: inside.map((p, i) => ({ name: p.slice(e.path.length + 1), kind: 'file', size: sizeOf(p), mtimeMs: i + 1, isLink: false })) } as never
+  })
+  on('fs.read', async (_, e) => {
+    const offset = e.offset ?? 0
+    calls.push(`read ${e.path} ${offset}`)
+    const held = gate
+    gate = undefined
+    if (held) await held
+    const all = bytes.get(e.path)
+    if (!all) return { deny: 'ENOENT' }
+    return { value: new TextDecoder().decode(all.slice(offset, e.length === undefined ? undefined : offset + e.length)) }
+  })
+  return {
+    calls,
+    reads: () => calls.filter(c => c.startsWith('read ')),
+    release: () => release(),
+    write: (path, text) => void bytes.set(path, new TextEncoder().encode(text)),
+  }
+}
+
+const ago = (ms: number): string => new Date(NOW - ms).toISOString()
+const lines = (...rows: string[]): string => rows.map(r => `${r}\n`).join('')
+
+// 1M uncached tokens: $4 on Opus 5.5 at the built-in prices.
+const MILLION = { input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+
+// One row of a model response: one request may be kept in several rows.
+const answer = (o: { request: string; ms: number; agentId?: string; model?: string; usage?: unknown; sessionId?: string }): string =>
+  JSON.stringify({
+    parentUuid: null,
+    isSidechain: o.agentId !== undefined,
+    agentId: o.agentId,
+    requestId: o.request,
+    type: 'assistant',
+    timestamp: ago(o.ms),
+    sessionId: o.sessionId ?? SESSION,
+    effort: 'high',
+    message: { model: o.model ?? 'claude-opus-5-5', id: `msg_${o.request}`, role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: o.usage ?? MILLION },
+  })
+
+const prompt = (o: { ms: number; agentId?: string; sessionId?: string; text?: string }): string =>
+  JSON.stringify({ type: 'user', agentId: o.agentId, timestamp: ago(o.ms), sessionId: o.sessionId ?? SESSION, message: { role: 'user', content: o.text ?? 'Map the code' } })
+
+const notice = (agentId: string, status: string, ms: number, via: 'queue' | 'user'): string => {
+  const content = `<task-notification>\n<task-id>${agentId}</task-id>\n<status>${status}</status>\n<summary>Agent finished</summary>\n</task-notification>`
+  return via === 'queue'
+    ? JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: ago(ms), sessionId: SESSION, content })
+    : JSON.stringify({ type: 'user', origin: { kind: 'task-notification' }, timestamp: ago(ms), sessionId: SESSION, message: { role: 'user', content } })
+}
+
+const toolResult = (toolUseId: string, ms: number): string =>
+  JSON.stringify({ type: 'user', timestamp: ago(ms), sessionId: SESSION, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: 'done' }] } })
+
+const meta = (over: Record<string, unknown> = {}): string =>
+  JSON.stringify({ agentType: 'Explore', description: 'Map the code', spawnDepth: 1, requestShape: 'background', finished: true, ...over })
+
+// A subagent's file: its prompt, then one request of 1M tokens.
+const agentFile = (agentId: string, o: { ms?: number; sessionId?: string } = {}): string =>
+  lines(prompt({ ms: (o.ms ?? 90_000) + 1000, agentId, sessionId: o.sessionId }), answer({ request: `r-${agentId}`, ms: o.ms ?? 90_000, agentId, sessionId: o.sessionId }))
+
+// A session: a main thread of 1M tokens kept in two rows, one subagent of 1M.
+const files = (over: Record<string, string> = {}): Record<string, string> => ({
+  [MAIN]: lines(prompt({ ms: 120_000 }), answer({ request: 'r1', ms: 100_000 }), answer({ request: 'r1', ms: 99_000 })),
+  [`${SUBS}/agent-a1.jsonl`]: agentFile('a1'),
+  [`${SUBS}/agent-a1.meta.json`]: meta(),
+  ...over,
+})
+
+const rebuiltStart = async ($: Engine, clock: MockClock): Promise<void> => {
+  await start($)
+  await clock.settle()
+}
+
+const header = (all: string[]): string => all.find(a => a.includes('Main thread')) ?? ''
+
+test('a session with no snapshot is rebuilt from its transcript files', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  transcripts(on, files())
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  // Two rows of one request count once: 1M tokens, $4, and no `~`.
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(header(all)).not.toContain('~$')
+  expect(all.some(a => a.includes('Map the code: Opus 5.5, finished, $4.00, 1.0M tokens'))).toBe(true)
+})
+
+// A fork's transcript is written only after its start: the rebuild finds it
+// when the main thread ends its first turn.
+test('a transcript written after the start is rebuilt at the end of the first turn', async ($, on) => {
+  const { clock } = world(on, { cost: 0 })
+  const disk = transcripts(on, {})
+  await rebuiltStart($, clock)
+  expect(disk.reads()).toHaveLength(0)
+
+  for (const [path, text] of Object.entries(files())) disk.write(path, text)
+  await $.turn.complete({ turnId: 't2', reason: 'answer', answer: 'ok', durationMs: 1000, isAborted: false })
+  await clock.settle()
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(all.some(a => a.includes('Map the code: Opus 5.5, finished'))).toBe(true)
+})
+
+test('a session with no subagents folder rebuilds its main thread alone', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const { [`${SUBS}/agent-a1.jsonl`]: _a, [`${SUBS}/agent-a1.meta.json`]: _m, ...mainOnly } = files()
+  transcripts(on, mainOnly)
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(all.some(a => a.includes('No subagents yet'))).toBe(true)
+})
+
+test('a session whose engine total is zero is rebuilt too', async ($, on) => {
+  const { clock } = world(on, { cost: 0 })
+  transcripts(on, files())
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(all.some(a => a.includes('Map the code'))).toBe(true)
+})
+
+test('rebuilt hour-long cache writes cost twice the input', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const hour = { ...MILLION, input_tokens: 0, cache_creation_input_tokens: 1_000_000, cache_creation: { ephemeral_1h_input_tokens: 1_000_000, ephemeral_5m_input_tokens: 0 } }
+  const over = { ...hour, cache_creation: { ephemeral_1h_input_tokens: 2_000_000, ephemeral_5m_input_tokens: 0 } }
+  transcripts(on, files({ [MAIN]: lines(answer({ request: 'r1', ms: 100_000, usage: hour }), answer({ request: 'r2', ms: 90_000, usage: over })) }))
+  await rebuiltStart($, clock)
+
+  // $8 each: more hour-long writes than writes are cut to the writes, not refused.
+  expect(header(await alts($))).toContain('$16.0 · 2.0M tokens')
+})
+
+test('a rebuild prices with the stored table', async ($, on) => {
+  const table = {
+    checkedAt: NOW - 1000,
+    rows: [
+      { key: 'fable-5-2', price: [8, 40, 0.2, 10] },
+      { key: 'opus-5-5', price: [4, 20, 0.2, 5] },
+      { key: 'sonnet-5-5', price: [2, 10, 0.1, 2.5] },
+      { key: 'haiku-5-5', price: [0.1, 0.5, 0.01, 0.125], long: { over: 100_000, price: [0.5, 2.5, 0.05, 0.625] } },
+    ],
+  }
+  const { clock } = world(on, { cost: 3.25, stored: { prices: table } })
+  transcripts(on, files({ [MAIN]: lines(answer({ request: 'r1', ms: 100_000, model: 'claude-fable-5-2' })) }))
+  await rebuiltStart($, clock)
+
+  // The built-in prices would take Fable 5.2 as Fable at $10.
+  expect(header(await alts($))).toContain('$8.00 · 1.0M tokens')
+})
+
+test('rebuilt runs end as their notifications, metas and results say', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const unfinished = { finished: undefined }
+  transcripts(
+    on,
+    files({
+      [MAIN]: lines(
+        answer({ request: 'r1', ms: 100_000 }),
+        notice('a2', 'failed', 50_000, 'user'),
+        // Only the queued copy of this one was kept.
+        notice('a5', 'completed', 50_000, 'queue'),
+        notice('a7', 'failed', 60_000, 'queue'),
+        notice('a7', 'completed', 40_000, 'user'),
+        toolResult('toolu_fg', 50_000),
+      ),
+      [`${SUBS}/agent-a2.jsonl`]: agentFile('a2'),
+      [`${SUBS}/agent-a2.meta.json`]: meta({ description: 'Run two' }),
+      [`${SUBS}/agent-a3.jsonl`]: agentFile('a3'),
+      [`${SUBS}/agent-a3.meta.json`]: meta({ description: 'Run three', ...unfinished }),
+      [`${SUBS}/agent-a4.jsonl`]: agentFile('a4'),
+      [`${SUBS}/agent-a4.meta.json`]: meta({ description: 'Run four', ...unfinished, stoppedByUser: true }),
+      [`${SUBS}/agent-a5.jsonl`]: agentFile('a5'),
+      [`${SUBS}/agent-a5.meta.json`]: meta({ description: 'Run five', ...unfinished }),
+      [`${SUBS}/agent-a6.jsonl`]: agentFile('a6'),
+      [`${SUBS}/agent-a6.meta.json`]: meta({ description: 'Run six', ...unfinished, toolUseId: 'toolu_fg', requestShape: 'foreground' }),
+      [`${SUBS}/agent-a7.jsonl`]: agentFile('a7'),
+      [`${SUBS}/agent-a7.meta.json`]: meta({ description: 'Run seven' }),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  const state = (title: string): string | undefined => all.find(a => a.startsWith(`${title}:`))?.split(', ')[1]
+  expect(state('Map the code')).toBe('finished')
+  expect(state('Run two')).toBe('failed')
+  expect(state('Run three')).toBe('interrupted')
+  expect(state('Run four')).toBe('stopped')
+  expect(state('Run five')).toBe('finished')
+  expect(state('Run six')).toBe('finished')
+  // The later notification wins.
+  expect(state('Run seven')).toBe('finished')
+})
+
+test('a nested run sits under the run that spawned it', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  transcripts(
+    on,
+    files({
+      [`${SUBS}/agent-a2.jsonl`]: agentFile('a2', { ms: 80_000 }),
+      [`${SUBS}/agent-a2.meta.json`]: meta({ description: 'Inner run', spawnDepth: 2, parentAgentId: 'a1' }),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(all.some(a => a.startsWith('↳ Inner run:'))).toBe(true)
+  expect(all.some(a => a.startsWith('Map the code:') && a.includes('1 sub'))).toBe(true)
+})
+
+test("a desktop fork's copied run takes the meta its origin kept", async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const { [`${SUBS}/agent-a1.meta.json`]: _m, ...rest } = files({ [`${SUBS}/agent-a1.jsonl`]: agentFile('a1', { sessionId: ORIGIN }) })
+  transcripts(on, { ...rest, [`${PROJECT}/${ORIGIN}/subagents/agent-a1.meta.json`]: meta({ description: 'Copied run' }) })
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(all.some(a => a.startsWith('Copied run:'))).toBe(true)
+  expect(header(all)).not.toContain('~$')
+})
+
+test('a run whose meta is nowhere stops the whole rebuild', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const { [`${SUBS}/agent-a1.meta.json`]: _m, ...rest } = files({ [`${SUBS}/agent-a1.jsonl`]: agentFile('a1', { sessionId: ORIGIN }) })
+  const { reads } = transcripts(on, rest)
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(reads().length).toBeGreaterThan(0)
+  expect(header(all)).toContain('~$3.25')
+  expect(all.some(a => a.includes('Map the code'))).toBe(false)
+})
+
+test('a run referenced but never written down is left out, the rest rebuilt', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  transcripts(on, files({ [MAIN]: lines(answer({ request: 'r1', ms: 100_000 }), toolResult('toolu_gone', 90_000)) }))
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(all.filter(a => a.includes(', finished, '))).toHaveLength(1)
+})
+
+for (const [name, row] of [
+  ['a broken line', '{"type":"assistant","requestId":"r9",'],
+  ['a count that is not a number', answer({ request: 'r9', ms: 95_000, usage: { ...MILLION, output_tokens: 'many' } })],
+] as const) {
+  test(`${name} in the middle stops the whole rebuild`, async ($, on) => {
+    const { clock } = world(on, { cost: 3.25 })
+    const { reads } = transcripts(on, files({ [MAIN]: lines(answer({ request: 'r1', ms: 100_000 }), row, answer({ request: 'r2', ms: 90_000 })) }))
+    await rebuiltStart($, clock)
+
+    const all = await alts($)
+    expect(reads().length).toBeGreaterThan(0)
+    expect(header(all)).toContain('~$3.25')
+    expect(all.some(a => a.includes('Map the code'))).toBe(false)
+  })
+}
+
+test('a last line cut short is left out and the rest rebuilt', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  transcripts(on, files({ [MAIN]: `${lines(answer({ request: 'r1', ms: 100_000 }))}{"type":"assistant","requestId":"r9",` }))
+  await rebuiltStart($, clock)
+
+  expect(header(await alts($))).toContain('$4.00 · 1.0M tokens')
+})
+
+test('error responses and runs born after the restore are left out', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  transcripts(
+    on,
+    files({
+      [MAIN]: lines(answer({ request: 'r1', ms: 100_000 }), answer({ request: 'r8', ms: 95_000, model: '<synthetic>' })),
+      [`${SUBS}/agent-a2.jsonl`]: agentFile('a2', { ms: -5000 }),
+      [`${SUBS}/agent-a2.meta.json`]: meta({ description: 'Born later' }),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(all.some(a => a.startsWith('Map the code:'))).toBe(true)
+  expect(all.some(a => a.startsWith('Born later:'))).toBe(false)
+})
+
+test('rows after the restore are counted live, once', async ($, on) => {
+  const { clock, store } = world(on, { cost: 3.25 })
+  answerSteps(on)
+  // The row the live step below writes, already in the file when the rebuild reads it.
+  transcripts(on, files({ [MAIN]: lines(answer({ request: 'r1', ms: 100_000 }), answer({ request: 'r2', ms: -1000 })) }))
+  await rebuiltStart($, clock)
+  await mainStep($)
+  await end($)
+
+  expect(store.get('session:s1')).toEqual(expect.objectContaining({ main: expect.objectContaining({ tokens: 1_001_000 }) }))
+})
+
+test('a file over 4 MiB is read in byte ranges, with text that is not ASCII', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  // Two bytes a character: a range advanced by the text's length would land wrong.
+  const head = prompt({ ms: 120_000, text: 'é'.repeat(MIB4 / 2 - 200) })
+  const { reads } = transcripts(on, files({ [MAIN]: lines(head, answer({ request: 'r1', ms: 100_000 })) }))
+  await rebuiltStart($, clock)
+
+  expect(reads().filter(r => r.startsWith(`read ${MAIN} `))).toEqual([`read ${MAIN} 0`, `read ${MAIN} ${MIB4}`])
+  expect(header(await alts($))).toContain('$4.00 · 1.0M tokens')
+})
+
+test('a session too large to read is left as it was', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const { calls, reads } = transcripts(on, files(), { sizes: { [MAIN]: 300 * 1024 * 1024 } })
+  await rebuiltStart($, clock)
+
+  expect(calls).toContain(`stat ${MAIN}`)
+  expect(reads()).toEqual([])
+  expect(header(await alts($))).toContain('~$3.25')
+})
+
+test('a rebuild that runs out of time is left out', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const { reads, release } = transcripts(on, files(), { hold: true })
+  await rebuiltStart($, clock)
+  await clock.advance(11_000)
+  release()
+  await clock.settle()
+
+  expect(reads()).toEqual([`read ${MAIN} 0`])
+  expect(header(await alts($))).toContain('~$3.25')
+})
+
+for (const refuse of ['session.info', 'fs.list'] as const) {
+  test(`a refused ${refuse} leaves the estimate`, async ($, on) => {
+    const { clock } = world(on, { cost: 3.25 })
+    const { calls } = transcripts(on, files(), { refuse })
+    await rebuiltStart($, clock)
+
+    expect(calls.some(c => c === refuse || c.startsWith('list '))).toBe(true)
+    expect(header(await alts($))).toContain('~$3.25')
+  })
+}
+
+test('past 200 runs the newest are kept', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const many: Record<string, string> = {}
+  for (let i = 0; i < 201; i++) {
+    many[`${SUBS}/agent-b${i}.jsonl`] = agentFile(`b${i}`, { ms: 90_000 - i })
+    many[`${SUBS}/agent-b${i}.meta.json`] = meta({ description: `Run b${i}` })
+  }
+  const { [`${SUBS}/agent-a1.jsonl`]: _a, [`${SUBS}/agent-a1.meta.json`]: _m, ...mainOnly } = files()
+  transcripts(on, { ...mainOnly, ...many })
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(all.filter(a => a.startsWith('Run b'))).toHaveLength(200)
+  expect(all.some(a => a.startsWith('Run b0:'))).toBe(false)
+  expect(all.some(a => a.startsWith('Run b200:'))).toBe(true)
+})
+
+test('after a rebuild the snapshot keeps the runs and drops the estimate mark', async ($, on) => {
+  const { clock, store } = world(on, { cost: 3.25 })
+  transcripts(on, files())
+  await rebuiltStart($, clock)
+  await end($)
+
+  const snap = store.get('session:s1')
+  expect(snap).toEqual(expect.objectContaining({ agents: [expect.objectContaining({ id: 'a1', agentId: 'a1', status: 'done', costUsd: 4 })] }))
+  expect(JSON.stringify(snap)).not.toContain('isCostRestored')
+})
+
+test('a snapshot still marked as an estimate is rebuilt', async ($, on) => {
+  const marked = snapshot({ agents: [], main: { model: 'claude-opus-5-5', tokens: 0, inputTokens: 0, outputTokens: 0, costUsd: 3.25, isCostRestored: true } })
+  const { clock } = world(on, { cost: 3.25, stored: { 'session:s1': marked } })
+  transcripts(on, files())
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(header(all)).not.toContain('~$')
+  expect(all.some(a => a.startsWith('Map the code:'))).toBe(true)
+})
+
+test('a run already listed under its agent id is not added again', async ($, on) => {
+  const marked = snapshot({ agents: [run({ id: 'toolu_1', agentId: 'a1' })], main: { tokens: 0, inputTokens: 0, outputTokens: 0, costUsd: 3.25, isCostRestored: true } })
+  const { clock } = world(on, { cost: 3.25, stored: { 'session:s1': marked } })
+  transcripts(on, files())
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).not.toContain('~$')
+  expect(all.filter(a => a.startsWith('Map the code:'))).toHaveLength(1)
+})
+
+test('a session that ends mid-rebuild keeps the estimate mark for the next resume', async ($, on) => {
+  const { clock, store } = world(on, { cost: 3.25 })
+  answerSteps(on)
+  const { reads, release } = transcripts(on, files(), { hold: true })
+  await rebuiltStart($, clock)
+  await mainStep($)
+  await end($)
+  release()
+
+  expect(reads().length).toBeGreaterThan(0)
+  expect(store.get('session:s1')).toEqual(expect.objectContaining({ agents: [], main: expect.objectContaining({ isCostRestored: true }) }))
+})
+
+test("a rebuild that lands after the process moved on leaves the new session's figures alone", async ($, on) => {
+  const { clock, session } = world(on, { cost: 3.25 })
+  const state = heldState(on)
+  const { reads, release } = transcripts(on, files(), { hold: true })
+  await rebuiltStart($, clock)
+  await end($, 'other')
+  session.id = 's2'
+  state.reset()
+  await $.classic.SessionStart({ source: 'resume' })
+  release()
+  await clock.settle()
+
+  const all = await alts($)
+  expect(reads().length).toBeGreaterThan(0)
+  expect(all.some(a => a.includes('Map the code'))).toBe(false)
+  expect(header(all)).not.toContain('$4.00')
+})
+
+test('an old run that works again goes on from its rebuilt row', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  answerSteps(on)
+  transcripts(on, files())
+  await rebuiltStart($, clock)
+  const stream = $.turn.step({ turnId: 't8', index: 0, agentId: 'a1', model: 'claude-opus-5-5', messages: [], system: [], tools: [] } as never)
+  for await (const _ of stream as AsyncIterable<unknown>) void _
+
+  expect((await alts($)).some(a => a.startsWith('Map the code:') && a.includes('running') && a.includes('$4.00, 1.0M tokens'))).toBe(true)
+})
+
+test('a second start in the process reads nothing again', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const { reads } = transcripts(on, files())
+  await rebuiltStart($, clock)
+  const first = reads().length
+  await rebuiltStart($, clock)
+
+  expect(first).toBeGreaterThan(0)
+  expect(reads()).toHaveLength(first)
+})
+
+test('a snapshot without the estimate mark reads no transcript', async ($, on) => {
+  const { clock } = world(on, { stored: { 'session:s1': snapshot() } })
+  const { reads } = transcripts(on, files())
+  await rebuiltStart($, clock)
+
+  expect(reads()).toEqual([])
+})

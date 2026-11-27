@@ -82,7 +82,8 @@ export type Main = {
   /**
    * `costUsd` started from the engine's own total for what the panel did not
    * see (a session resumed with no snapshot): an estimate that also holds the
-   * subagents of that time.
+   * subagents of that time. Cleared when a rebuild from the transcript files
+   * replaces it; a snapshot that keeps it asks for that rebuild at the next resume.
    */
   isCostRestored?: boolean
 }
