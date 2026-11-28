@@ -564,9 +564,6 @@ const isFoldable = (a: AgentRun): boolean => a.status === 'done' || a.status ===
 const endWordOf = (a: AgentRun): string =>
   a.status === 'stopped' ? S.isStopped : a.status === 'interrupted' ? S.isInterrupted : ''
 
-// Runs whose slot holds a Button beside the drawing: the stop, or the fold arrow.
-const hasSlotButton = (a: AgentRun): boolean => a.status === 'running' || isFoldable(a)
-
 // What a run says it is, for a screen reader.
 const stateOf = (a: AgentRun): string =>
   a.status === 'running' ? (a.isStopRequested ? S.stopping : S.isRunning) : a.status === 'failed' ? S.isFailed : endWordOf(a) || S.isFinished
@@ -857,8 +854,6 @@ const FOLD_SUB: RowGeom = { H: 32, gap: 0, scale: 0.5, textX: 22 }
 const geomOf = (r: TreeRow, isFold: boolean): RowGeom =>
   r.depth > 0 ? (isFold ? FOLD_SUB : FULL_SUB) : isFold ? FOLD_ROOT : FULL_ROOT
 
-const rowHeight = (r: TreeRow, isFold = false): number => geomOf(r, isFold).H
-
 // Baselines of `n` lines `gap` apart, centred on the row (+4: half a cap height).
 const baselines = (H: number, n: number, gap: number): number[] =>
   Array.from({ length: n }, (_, k) => Math.round(H / 2 + 4 - ((n - 1) * gap) / 2 + k * gap))
@@ -869,11 +864,25 @@ const crabTop = (H: number, sc: number): number => Math.round(H / 2 - 18 * sc)
 // The metrics form a borderless table of three right-aligned columns, the same
 // widths on every row, so cost, time and tokens line up down the whole list.
 const COL_GAP = 20
-// The slot right of each desktop row's time column: a finished run's fold
-// arrow, or the status mark of a run still working or failed. ROW_GAP keeps it
-// clear of the time column.
+// The slot right of each desktop row's time column: a failed run draws its
+// mark there; a running or finished run leaves it blank for its stop or fold
+// Button, which lies over it. Every row is drawn the full width, so all rows
+// shrink alike and their columns line up. ROW_GAP keeps the slot clear of the
+// time column.
 const ARROW_W = 16
 const ROW_GAP = 4
+// The desktop pane's layout, the same rules as the usage-stats mod.
+// CSS pixels per pane column, a little above the desktop's code-font advance,
+// so the SVGs come out at least as wide as the pane and are only ever shrunk.
+const PX_PER_COLUMN = 9.5
+// Rows between the pane's sections, and above the first one.
+const PANE_GAP = 4
+const PANE_TOP = 2
+// Columns of room on each side, growing with the pane: 4 % of its width, plus
+// a fifth of every column past 80, so a wide pane keeps its content narrower.
+// From 2 columns in a narrow pane to 40 in a very wide one.
+export const sidePadding = (cols: number): number =>
+  Math.max(2, Math.min(40, Math.round(cols * 0.04 + Math.max(0, cols - 80) * 0.2)))
 // The metric columns of the rows, and of the header above them, from the pane's width.
 const rowEdges = (W: number): [number, number, number] => metricEdges(W - ARROW_W - ROW_GAP)
 // A foldable row lights while hovered. A translucent grey reads on
@@ -937,8 +946,6 @@ const agentSvg = (W: number, row: TreeRow, at: number, bodyIdx: number, isFold =
   const crabY = crabTop(H, sc)
   const x0 = ind + g.textX
   const [c1, c2, c3] = rowEdges(W)
-  // A run with a Button in the slot leaves it to the Button, beside the drawing.
-  const svgW = hasSlotButton(a) ? W - ARROW_W : W
   const crabBottom = crabY + Math.round(28 * sc)
 
   // Tree lines: ancestors with later siblings keep their rail; this row's own
@@ -978,7 +985,7 @@ const agentSvg = (W: number, row: TreeRow, at: number, bodyIdx: number, isFold =
     const titleW = Math.max(0, c2 - METRIC_COLS[1] - x0 - 12 - textWidth(stopped, 11))
     const title = xml(fitText(a.description || a.type, size, titleW)) + (stopped ? `<tspan class="mk" font-size="11" font-weight="600">${xml(stopped)}</tspan>` : '')
     return svg(
-      svgW,
+      W,
       H,
       `${lines.join('')}${crabSvg}
 ${text(x0, y ?? 0, size, 's', title, ' font-weight="500"')}
@@ -1060,7 +1067,7 @@ ${mark}${groupEnd}`,
   }
 
   return svg(
-    svgW,
+    W,
     H,
     `${lines.join('')}${crabSvg}
 ${text(x0, l1, titleSize, 't', xml(fitText(a.description || a.type, titleSize, titleW)), ' font-weight="600"')}
@@ -2081,8 +2088,13 @@ export const register: Register = on => {
 
     if (e.surface === 'desktop' && 'Svg' in ui) {
       const { Svg } = ui
-      const W = Math.max(240, Math.min(900, (e.props.bodyColumns || 40) * 8 - 8))
-      const section = (key: string, text: string) => <Svg key={key} source={noteSvg(W, text)} alt={text} width={W} height={NOTE_H} />
+      // Drawn a little wider than the pane, then fitted to it: with no width
+      // given, the app shrinks the markup to the slot, so every section ends at
+      // the same right edge, and the side padding stays equal on both sides.
+      const cols = Math.max(24, e.props.bodyColumns || 40)
+      const pad = sidePadding(cols)
+      const W = Math.max(240, Math.min(1400, Math.round((cols - 2 * pad) * PX_PER_COLUMN)))
+      const note = (key: string, text: string) => <Svg key={key} source={noteSvg(W, text)} alt={text} />
 
       // The desktop panel never collapses: no Collapse button, and
       // Finished always shows. A run still working or finished has a Button in
@@ -2098,10 +2110,15 @@ export const register: Register = on => {
         keptButtons.set(key, { label, element })
         return element
       }
-      // The slot's keyed Box: the stop and the fold arrow sit at the same place.
+      // The slot's keyed Box: the stop and the fold arrow sit at the same place,
+      // over the blank slot at the row's right edge, centred on the row's height.
+      // Over the drawing, not beside it, so every row's drawing is W wide and
+      // shrinks alike: the columns stay lined up with no pixel width guessed.
       const slot = (id: string, button: RenderElement, hover?: { backgroundColor: string }) => (
-        <Box key={`${SLOT_KEY}${id}`} hover={hover}>
-          {button}
+        <Box position="absolute" top={0} bottom={0} right={0} flexDirection="column" justifyContent="center">
+          <Box key={`${SLOT_KEY}${id}`} hover={hover}>
+            {button}
+          </Box>
         </Box>
       )
       // One press of the stop stops the run. A run already stopping keeps the
@@ -2112,12 +2129,12 @@ export const register: Register = on => {
         slot(a.id, kept(`${STOP_KEY}${a.id}`, '■', () => void requestStop($, a.id)), a.isStopRequested ? undefined : { backgroundColor: STOP_HOVER })
       const agentRow = (r: TreeRow) => {
         const isFold = isFolded(r.a, p)
-        const art = <Svg source={agentSvg(W, r, at, bodyIndexOf(list, r.a), isFold)} alt={altOf(r, stateOf(r.a))} width={hasSlotButton(r.a) ? W - ARROW_W : W} height={rowHeight(r, isFold)} />
+        const art = <Svg source={agentSvg(W, r, at, bodyIndexOf(list, r.a), isFold)} alt={altOf(r, stateOf(r.a))} />
         return (
-          <Box key={r.a.id} flexDirection="row" alignItems="center" hover={isFoldable(r.a) ? { backgroundColor: ROW_HOVER } : undefined}>
+          <Box key={r.a.id} flexDirection="column" hover={isFoldable(r.a) ? { backgroundColor: ROW_HOVER } : undefined}>
             {art}
             {/* A run that ended well folds itself; its arrow unfolds it. An SVG
-                takes no press, so the arrow is a one-glyph Button beside the row. */}
+                takes no press, so the arrow is a one-glyph Button over the row's slot. */}
             {isFoldable(r.a) && slot(r.a.id, kept(`${FOLD_KEY}${r.a.id}`, isFold ? '▸' : '▾', () => void toggleRun($, r.a.id)))}
             {r.a.status === 'running' && stopSlot(r.a)}
           </Box>
@@ -2127,35 +2144,31 @@ export const register: Register = on => {
       const finishedEls = finishedRows.map(agentRow)
       // Buttons no longer drawn are let go.
       for (const key of keptButtons.keys()) if (!drawnKeys.has(key)) keptButtons.delete(key)
+      // Sections PANE_GAP rows apart. Inside a section nothing comes between:
+      // the header's card goes on in the subagents' drawing, and each list's
+      // rows stack right under its title.
       return (
-        <Box flexDirection="column">
-          <Svg
-            source={headerSvg(W, where, m)}
-            alt={[`${S.repo}: ${where.folder}`, where.path, where.branch, `${S.mainThread}: ${mainModel(m)}`, ...mainSummary(m)].filter(Boolean).join(', ')}
-            width={W}
-            height={HEADER_H}
-          />
-          <Svg source={subagentsSvg(W, t, list)} alt={`${S.subagents}: ${summary}`} width={W} height={subagentsHeight(W)} />
-          {isEmpty && (
-            // The empty state takes the same air as the sections and the labels' grey.
-            <Box key="empty" marginTop={1}>
-              <Svg source={noteSvg(W, S.empty)} alt={S.empty} width={W} height={NOTE_H} />
-            </Box>
-          )}
+        <Box flexDirection="column" gap={PANE_GAP} paddingX={pad} paddingTop={PANE_TOP}>
+          <Box key="head" flexDirection="column">
+            <Svg
+              source={headerSvg(W, where, m)}
+              alt={[`${S.repo}: ${where.folder}`, where.path, where.branch, `${S.mainThread}: ${mainModel(m)}`, ...mainSummary(m)].filter(Boolean).join(', ')}
+            />
+            <Svg source={subagentsSvg(W, t, list)} alt={`${S.subagents}: ${summary}`} />
+          </Box>
+          {isEmpty && note('empty', S.empty)}
           {runningRows.length > 0 && (
-            // The same air above Running as above Finished.
-            <Box key="h-run" marginTop={1}>
-              {section('h-run-text', `${S.running} · ${runningCount}`)}
+            <Box key="running" flexDirection="column">
+              {note('h-run-text', `${S.running} · ${runningCount}`)}
+              {runningEls}
             </Box>
           )}
-          {runningEls}
           {finishedRows.length > 0 && (
-            // Air above Finished, so it reads as its own group.
-            <Box key="h-done" marginTop={1}>
-              {section('h-done-text', `${S.finished} · ${finishedRows.length}`)}
+            <Box key="finished" flexDirection="column">
+              {note('h-done-text', `${S.finished} · ${finishedRows.length}`)}
+              {finishedEls}
             </Box>
           )}
-          {finishedEls}
         </Box>
       )
     }
