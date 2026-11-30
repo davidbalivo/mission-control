@@ -204,22 +204,22 @@ test('the usage table sums the main thread and the subagents', async ($, on) => 
   await start($)
 
   // Orchestrator $12.5 and 2.0M tokens, one subagent $4.00 and 1.0M tokens.
-  expect(await usageOf($)).toBe('Usage: Orchestrator $12.5, 2.0M tokens; Subagents $4.00, 1.0M tokens, 0:30; Total $16.5, 3.0M tokens')
-  // Only the total's cost is teal.
+  expect(await usageOf($)).toBe('Usage: Orchestrator $12.5, 2.0M tokens; Subagents $4.00, 1.0M tokens, 0:30; Session $16.5, 3.0M tokens')
+  // Only the session's cost is green.
   const source = await rowSource($, 'Usage')
-  expect(source.match(/class="mvC"[^>]*>[^<]*</g)?.map(m => m.slice(m.lastIndexOf('>') + 1, -1))).toEqual(['$16.5'])
-  // The subagents' row shows the bare count, with no word after it.
-  expect(source).toContain('<tspan class="ml">1</tspan>')
+  expect(source.match(/class="cG"[^>]*>[^<]*</g)?.map(m => m.slice(m.lastIndexOf('>') + 1, -1))).toEqual(['$16.5'])
+  // The subagents' row shows no count of runs.
+  expect(source).not.toContain('>·<')
   expect(source).not.toMatch(/>\s*agents?</)
 })
 
-test('before any subagent the table holds the main thread alone, its cost teal', async ($, on) => {
+test('before any subagent the table holds the main thread alone, its cost green', async ($, on) => {
   world(on, { stored: { 'session:s1': snapshot({ agents: [] }) } })
   await start($)
 
   expect(await usageOf($)).toBe('Usage: Orchestrator $12.5, 2.0M tokens')
   const source = await rowSource($, 'Usage')
-  expect(source.match(/class="mvC"[^>]*>[^<]*</g)?.map(m => m.slice(m.lastIndexOf('>') + 1, -1))).toEqual(['$12.5'])
+  expect(source.match(/class="cG"[^>]*>[^<]*</g)?.map(m => m.slice(m.lastIndexOf('>') + 1, -1))).toEqual(['$12.5'])
   expect(source).not.toContain('Subagents')
 })
 
@@ -229,7 +229,7 @@ test('a total over a restored estimate keeps its mark', async ($, on) => {
   transcripts(on, {})
   await start($)
 
-  expect(await usageOf($)).toContain('Total ~$7.25, 1.0M tokens')
+  expect(await usageOf($)).toContain('Session ~$7.25, 1.0M tokens')
 })
 
 // The drawing of the row titled `title`: its time is drawn, not said in its alt text.
@@ -437,7 +437,7 @@ test('the total time counts the main thread and the subagents once where they ov
   await completeA1($, 't1')
 
   // Main 0:00-2:00, the subagent 1:00-3:00: three minutes of work, not four.
-  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 2:00; Subagents $0.00, 0 tokens, 2:00; Total $0.00, 0 tokens, 3:00')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 2:00; Subagents $0.00, 0 tokens, 2:00; Session $0.00, 0 tokens, 3:00')
 })
 
 test('a turn whose start went unheard takes its length, never the turn before it', async ($, on) => {
