@@ -979,9 +979,10 @@ const COL_GAP = 20
 // mark there; a running or finished run leaves it blank for its stop or fold
 // Button, which lies over it. Every row is drawn the full width, so all rows
 // shrink alike and their columns line up. ROW_GAP keeps the slot clear of the
-// time column.
+// time column: the stop's native Button runs a little wider than ARROW_W and
+// does not grow with the drawing, so 4 px left it touching the figures.
 const ARROW_W = 16
-const ROW_GAP = 4
+const ROW_GAP = 12
 // The desktop pane's layout, the same rules as the usage-stats mod.
 // CSS pixels per pane column, a little above the desktop's code-font advance,
 // so the SVGs come out at least as wide as the pane and are only ever shrunk.
