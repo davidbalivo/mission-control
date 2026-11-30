@@ -839,8 +839,8 @@ const CTX_MID = Y_CTX + 4
 const SIZE_CTX = 14
 // The limits' percentages, a step under the labels beside them.
 const SIZE_LIMIT = 11
-const CTX_BAR_H = 6
-const LIMIT_BAR_H = 4
+const CTX_BAR_H = 4
+const LIMIT_BAR_H = 2
 // The first limit row's baseline: its middle 36 px under the context's when
 // the context has its tokens line, 40 px when it has none.
 const Y_LIMIT = Y_CTX + 44
@@ -917,14 +917,15 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
   // stay put as the figures change.
   const labelW =
     Math.max(boldWidth(S.context, SIZE), textWidth(ctxSub.replace(/\d/g, '8'), SIZE_SUB) * 1.08, ...limits.map(l => textWidth(`${l.label} ${S.limit}`, SIZE))) + 14
-  const barX = x0 + labelW
+  // Whole pixels, so the thin bars' rounded ends stay crisp.
+  const barX = Math.round(x0 + labelW)
   // The percentages' column fits the larger of the two sizes.
-  const barW = Math.max(20, c3 - boldWidth('888%', Math.max(SIZE_CTX, SIZE_LIMIT)) - 16 - barX)
+  const barW = Math.max(20, Math.round(c3 - boldWidth('888%', Math.max(SIZE_CTX, SIZE_LIMIT)) - 16 - barX))
   const bar = (mid: number, h: number, p: number, cls: string): string => {
     const y = Math.round(mid - h / 2)
     return (
       `<rect class="k" x="${barX}" y="${y}" width="${barW}" height="${h}" rx="${h / 2}"/>` +
-      (p > 0 ? `<rect class="${cls}" x="${barX}" y="${y}" width="${Math.max(h, Math.round((barW * Math.min(100, p)) / 100))}" height="${h}" rx="${h / 2}"/>` : '')
+      (p > 0 ? `<rect class="${cls}" x="${barX}" y="${y}" width="${Math.max(h, 4, Math.round((barW * Math.min(100, p)) / 100))}" height="${h}" rx="${h / 2}"/>` : '')
     )
   }
 
