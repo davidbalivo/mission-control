@@ -1,6 +1,6 @@
 {
   "name": "mission-control",
-  "version": "0.9.12",
+  "version": "0.9.13",
   "description": "A header with the workspace (folder, git branch), the main thread (model, context, limits) and a usage table (tokens, cost and time for the main thread, the subagents and the session total), and a live panel of every subagent: model, effort, steps, context, tokens in and out, estimated cost and time. Runs that end well fold to one line.",
   "author": {
     "name": "davidbalivo",
