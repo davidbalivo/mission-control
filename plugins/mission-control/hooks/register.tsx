@@ -30,7 +30,8 @@ const PANE = 'mission-control'
 const S = {
   pane: 'Mission Control',
   repo: 'Repo',
-  mainThread: 'Orchestrator',
+  mainThread: 'Main agent',
+  main: 'Main',
   subagents: 'Subagents',
   usage: 'Usage',
   total: 'Session',
@@ -766,8 +767,8 @@ const boldWidth = (s: string, size: number): number => textWidth(s, size) * HEAD
 // reads apart from the 11 px column labels.
 const TITLE_TRACKING = 0.8
 const sectionTitle = (x: number, y: number, title: string): string =>
-  svgText(x, y, 10, 'm', xml(title.toUpperCase()), `${BOLD} letter-spacing="${TITLE_TRACKING}"`)
-const titleWidth = (title: string): number => boldWidth(title.toUpperCase(), 10) + TITLE_TRACKING * title.length
+  svgText(x, y, SIZE_CAPS, 'm', xml(title.toUpperCase()), `${BOLD} letter-spacing="${TITLE_TRACKING}"`)
+const titleWidth = (title: string): number => boldWidth(title.toUpperCase(), SIZE_CAPS) + TITLE_TRACKING * title.length
 
 // One figure of a row: its width and its markup, drawn at a given x.
 type Figure = { w: number; body: string }
@@ -826,7 +827,16 @@ const CARD_PAD_TOP = 32
 const CARD_PAD_BOTTOM = 24
 const CARD_GAP_BELOW = 16
 const Y_TITLE = CARD_TOP + CARD_PAD_TOP
+// The panel's type scale, four steps used everywhere: SIZE_CAPS for the card
+// titles; SIZE_SMALL for column labels, units, secondary figures and the
+// limits' percentages; SIZE for names and figures; SIZE_KEY for the one figure
+// each card leads with (the context's percentage, the session's cost) and the
+// folder. The agent rows use the same two sizes as SIZE and SIZE_SMALL, as
+// literals.
+const SIZE_CAPS = 10
+const SIZE_SMALL = 11
 const SIZE = 12
+const SIZE_KEY = 14
 // The main thread's card, top to bottom: the context's row (its label at
 // Y_CTX, its tokens at Y_CTX_SUB, bar and percentage centered on CTX_MID, or
 // on the label alone with no tokens line), the limit rows LIMIT_LINE apart at
@@ -834,12 +844,8 @@ const SIZE = 12
 // the tokens line.
 const Y_CTX = Y_TITLE + 28
 const Y_CTX_SUB = Y_CTX + 16
-const SIZE_SUB = 11
 // The middle of the label's caps and the tokens' line under it.
 const CTX_MID = Y_CTX + 4
-const SIZE_CTX = 14
-// The limits' percentages, a step under the labels beside them.
-const SIZE_LIMIT = 11
 const CTX_BAR_H = 4
 const LIMIT_BAR_H = 2
 // The first limit row's baseline: its middle 36 px under the context's when
@@ -881,17 +887,17 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
   if (where.branch) {
     const maxText = Math.max(30, W * 0.4 - 26)
     let branch = where.branch
-    while (branch.length > 2 && monoWidth(branch, 11) > maxText) branch = branch.slice(0, -2) + '…'
-    const pw = Math.round(26 + monoWidth(branch, 11))
+    while (branch.length > 2 && monoWidth(branch, SIZE_SMALL) > maxText) branch = branch.slice(0, -2) + '…'
+    const pw = Math.round(26 + monoWidth(branch, SIZE_SMALL))
     pillX = c3 - pw
     pill =
       `<rect class="tile" x="${pillX}" y="${Y_ID - 11}" width="${pw}" height="18" rx="6"/>${BRANCH_ICON(pillX + 6, Y_ID - 8)}` +
-      `<text class="t" x="${pillX + 20}" y="${Y_ID + 2}" font-family="${MONO}" font-size="11">${xml(branch)}</text>`
+      `<text class="t" x="${pillX + 20}" y="${Y_ID + 2}" font-family="${MONO}" font-size="${SIZE_SMALL}">${xml(branch)}</text>`
   }
-  const folder = fitText(where.folder || '—', 14, Math.max(40, pillX - x0 - 12 - 60))
-  const pathX = Math.round(x0 + textWidth(folder, 14) * 1.04 + 6)
+  const folder = fitText(where.folder || '—', SIZE_KEY, Math.max(40, pillX - x0 - 12 - 60))
+  const pathX = Math.round(x0 + textWidth(folder, SIZE_KEY) * 1.04 + 6)
   const pathW = pillX - 12 - pathX
-  const path = where.path && pathW > 30 ? svgText(pathX, Y_ID, 11, 'mk', xml(fitMiddle(where.path, 11, pathW))) : ''
+  const path = where.path && pathW > 30 ? svgText(pathX, Y_ID, SIZE_SMALL, 'mk', xml(fitMiddle(where.path, SIZE_SMALL, pathW))) : ''
 
   // Title line: the model on the right, in the row's grey, its effort in the
   // lighter one; the effort goes first when room runs out.
@@ -917,11 +923,11 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
   // Digits measured as 8s: drawn tabular, every digit is as wide, so the bars
   // stay put as the figures change.
   const labelW =
-    Math.max(boldWidth(S.context, SIZE), textWidth(ctxSub.replace(/\d/g, '8'), SIZE_SUB) * 1.08, ...limits.map(l => textWidth(`${l.label} ${S.limit}`, SIZE))) + 14
+    Math.max(boldWidth(S.context, SIZE), textWidth(ctxSub.replace(/\d/g, '8'), SIZE_SMALL) * 1.08, ...limits.map(l => textWidth(`${l.label} ${S.limit}`, SIZE))) + 14
   // Whole pixels, so the thin bars' rounded ends stay crisp.
   const barX = Math.round(x0 + labelW)
-  // The percentages' column fits the larger of the two sizes.
-  const barW = Math.max(20, Math.round(c3 - boldWidth('888%', Math.max(SIZE_CTX, SIZE_LIMIT)) - 16 - barX))
+  // The percentages' column fits the context's, the larger.
+  const barW = Math.max(20, Math.round(c3 - boldWidth('888%', SIZE_KEY) - 16 - barX))
   const bar = (mid: number, h: number, p: number, cls: string): string => {
     const y = Math.round(mid - h / 2)
     return (
@@ -932,9 +938,9 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
 
   const ctxRow =
     svgText(x0, Y_CTX, SIZE, 'ml', xml(S.context), BOLD) +
-    (ctxTokens ? svgText(x0, Y_CTX_SUB, SIZE_SUB, 't', ctxTokens) : '') +
+    (ctxTokens ? svgText(x0, Y_CTX_SUB, SIZE_SMALL, 't', ctxTokens) : '') +
     bar(ctxMid, CTX_BAR_H, pct, pctClass) +
-    svgText(c3, Math.round(ctxMid + SIZE_CTX * 0.35), SIZE_CTX, pctClass, `${pct}%`, END + BOLD)
+    svgText(c3, Math.round(ctxMid + SIZE_KEY * 0.35), SIZE_KEY, pctClass, `${pct}%`, END + BOLD)
   const limitRows = limits
     .map((l, i) => {
       const y = Y_LIMIT + LIMIT_LINE * i
@@ -942,7 +948,7 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
       return (
         svgText(x0, y, SIZE, 'ml', xml(`${l.label} ${S.limit}`)) +
         bar(midOf(y, SIZE), LIMIT_BAR_H, l.pct, cls) +
-        svgText(c3, y, SIZE_LIMIT, cls === 'ml' ? 't' : cls, `${l.pct}%`, END + BOLD)
+        svgText(c3, y, SIZE_SMALL, cls === 'ml' ? 't' : cls, `${l.pct}%`, END + BOLD)
       )
     })
     .join('')
@@ -957,7 +963,7 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
   return svg(
     W,
     bottom + CARD_GAP_BELOW,
-    `${svgText(x0, Y_ID, 14, 't', xml(folder), BOLD)}${path}${pill}
+    `${svgText(x0, Y_ID, SIZE_KEY, 't', xml(folder), BOLD)}${path}${pill}
 ${cardPath(cx, CARD_TOP, cardW, bottom)}
 ${sectionTitle(x0, Y_TITLE, S.mainThread)}${svgText(c3, Y_TITLE, SIZE, 'ml', model, END)}
 ${ctxRow}
@@ -975,8 +981,8 @@ ${svgText(x0, yTokens, SIZE, 'mk', xml(S.tokens))}${svgText(c3, yTokens, SIZE, '
 // session's, its cost then in the session's green. The subagents' row says
 // how many runs still work and how many failed, with no count of all runs.
 // Names in `.ml`, figures in `.t`, labels and units in `.mk`; the session's
-// row bold in `.t`, its cost the card's only colored figure, in the green of
-// a healthy context, SIZE_TOTAL.
+// row bold, its name in `.ml` and its figures in `.t`, its cost the card's
+// only colored figure, in the green of a healthy context, SIZE_KEY.
 const SUB_TITLE = CARD_PAD_TOP
 const LABELS_BELOW = 22
 const USAGE_LINE = 22
@@ -985,12 +991,11 @@ const USAGE_LINE = 22
 const BAND_ABOVE = 14
 const BAND_LINE = 26
 const BAND_BELOW = 18
-const SIZE_TOTAL = 16
 const hasSubagents = (list: readonly AgentRun[]): boolean => list.length > 0
-// The session's cost in green at the USD column: SIZE_TOTAL while it stays
+// The session's cost in green at the USD column: SIZE_KEY while it stays
 // 12 px clear of the time column, else SIZE.
 const usageCost = (c2: number, c3: number, y: number, cost: string): string =>
-  svgText(c3, y, boldWidth(cost, SIZE_TOTAL) <= c3 - c2 - 12 ? SIZE_TOTAL : SIZE, 'cG', xml(cost), END + BOLD)
+  svgText(c3, y, boldWidth(cost, SIZE_KEY) <= c3 - c2 - 12 ? SIZE_KEY : SIZE, 'cG', xml(cost), END + BOLD)
 const usageRows = () => {
   const yLab = SUB_TITLE + LABELS_BELOW
   const yMain = yLab + USAGE_LINE
@@ -1040,7 +1045,7 @@ const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readon
   )
   const isAlone = !hasSubagents(list)
   const mainRow =
-    svgText(x0, yMain, SIZE, 'ml', xml(fitText(S.mainThread, SIZE, c1 - x0 - textWidth(fmtTokens(m.tokens), SIZE) - 16))) +
+    svgText(x0, yMain, SIZE, 'ml', xml(fitText(S.main, SIZE, c1 - x0 - textWidth(fmtTokens(m.tokens), SIZE) - 16))) +
     svgText(c1, yMain, SIZE, 't', xml(fmtTokens(m.tokens)), END) +
     (hasMainTime(m) ? svgText(c2, yMain, SIZE, 't', xml(fmtTime(mainTime(m, at))), END) : '') +
     (isAlone ? usageCost(c2, c3, yMain, mainCost(m)) : svgText(c3, yMain, SIZE, 't', xml(mainCost(m)), END))
@@ -1056,7 +1061,7 @@ const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readon
   const band = !isAlone
     ? `<path class="k" fill-opacity="0.35" d="M${cx} ${yBand}H${cardW}V${bottom - r}a${r} ${r} 0 0 1 -${r} ${r}H${cx + r}a${r} ${r} 0 0 1 -${r} -${r}Z"/>` +
       `<rect class="k" x="${cx}" y="${yBand}" width="${cardW - cx}" height="1"/>` +
-      svgText(x0, yTotal, SIZE, 't', xml(fitText(S.total, SIZE, c1 - x0 - boldWidth(fmtTokens(sum.tokens), SIZE) - 12)), BOLD) +
+      svgText(x0, yTotal, SIZE, 'ml', xml(fitText(S.total, SIZE, c1 - x0 - boldWidth(fmtTokens(sum.tokens), SIZE) - 12)), BOLD) +
       svgText(c1, yTotal, SIZE, 't', xml(fmtTokens(sum.tokens)), END + BOLD) +
       (hasMainTime(m) ? svgText(c2, yTotal, SIZE, 't', xml(fmtTime(sessionTime(m, list, at))), END + BOLD) : '') +
       usageCost(c2, c3, yTotal, sum.cost)
@@ -1066,7 +1071,7 @@ const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readon
     H,
     `${cardPath(cx, 0, cardW, bottom)}
 ${sectionTitle(x0, SUB_TITLE, S.usage)}
-${svgText(c1, yLab, 11, 'mk', S.tokens, END)}${svgText(c2, yLab, 11, 'mk', S.time, END)}${svgText(c3, yLab, 11, 'mk', S.cost, END)}
+${svgText(c1, yLab, SIZE_SMALL, 'mk', S.tokens, END)}${svgText(c2, yLab, SIZE_SMALL, 'mk', S.time, END)}${svgText(c3, yLab, SIZE_SMALL, 'mk', S.cost, END)}
 ${mainRow}${subRow}${band}`,
   )
 }
@@ -1076,7 +1081,7 @@ const usageAlt = (m: Main, t: ReturnType<typeof totals>, list: readonly AgentRun
   const sum = sessionTotal(m, t)
   const time = (ms: number): string => (hasMainTime(m) ? `, ${fmtTime(ms)}` : '')
   return [
-    `${S.usage}: ${S.mainThread} ${mainCost(m)}, ${fmtTokens(m.tokens)} ${S.tokensWord}${time(mainTime(m, at))}`,
+    `${S.usage}: ${S.main} ${mainCost(m)}, ${fmtTokens(m.tokens)} ${S.tokensWord}${time(mainTime(m, at))}`,
     ...(hasSubagents(list)
       ? [
           `${S.subagents} ${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} ${S.tokensWord}, ${fmtTime(t.time)}`,
@@ -1091,7 +1096,7 @@ const usageAlt = (m: Main, t: ReturnType<typeof totals>, list: readonly AgentRun
 // not a dim Text, so the grey is ours and not the surface's.
 const NOTE_H = 18
 const noteSvg = (W: number, text: string): string =>
-  svg(W, NOTE_H, `<text class="mk" x="0" y="13" font-family="${FONT}" font-size="11">${xml(text)}</text>`)
+  svg(W, NOTE_H, `<text class="mk" x="0" y="13" font-family="${FONT}" font-size="${SIZE_SMALL}">${xml(text)}</text>`)
 
 // The task's own progress when the worker reports steps; a finished run is full.
 const progressOf = (a: AgentRun): number | null => {
@@ -1180,12 +1185,12 @@ const SLOT_HOVER = { dimColor: true, backgroundColor: 'rgba(0,0,0,0)' } as const
 // new drawing; the Button's eases in, hence SLOT_HOVER. Darker than ROW_HOVER.
 const STOP_HOVER = 'rgba(128,128,128,0.2)'
 // Widths also fit the usage card's bold totals (bold runs ~6% wider); its
-// 16 px USD shrinks where it would not fit (`usageCost`).
+// SIZE_KEY USD shrinks where it would not fit (`usageCost`).
 const HEADER_BOLD = 1.06
 const METRIC_COLS: [number, number, number] = [
-  Math.max(textWidth('888k', 11), textWidth('8.8M', 14) * HEADER_BOLD),
-  Math.max(textWidth('in 8.8M', 11), textWidth('$88.88', 14) * HEADER_BOLD),
-  Math.max(textWidth('out 888k', 11), textWidth('8:88:88', 14) * HEADER_BOLD),
+  Math.max(textWidth('888k', SIZE_SMALL), textWidth('8.8M', SIZE_KEY) * HEADER_BOLD),
+  Math.max(textWidth('in 8.8M', SIZE_SMALL), textWidth('$88.88', SIZE_KEY) * HEADER_BOLD),
+  Math.max(textWidth('out 888k', SIZE_SMALL), textWidth('8:88:88', SIZE_KEY) * HEADER_BOLD),
 ]
 // Right edge of each column, from the row's right edge.
 const metricEdges = (RX: number): [number, number, number] => {
