@@ -445,7 +445,8 @@ const mainSpans = (m: Main, at: number): (readonly [number, number])[] =>
 /** Whether the panel measured the main thread's time: false for a session saved before it did. */
 const hasMainTime = (m: Main): boolean => m.spans !== undefined || m.turnAt !== undefined
 
-const mainTime = (m: Main, at: number): number => mainSpans(m, at).reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0)
+// A union: a span read back from the transcript never counts twice with the turn still open.
+const mainTime = (m: Main, at: number): number => unionOf(mainSpans(m, at))
 
 // The session's working time: the main thread's turns and every run's spans,
 // whatever overlaps counted once.
@@ -465,24 +466,32 @@ const addTurnSpan = (m: Main, start: number, at: number): [number, number][] => 
 const closeTurn = (m: Main, turnId: string, at: number, durationMs: number): Main => {
   if (m.turnId === turnId) {
     const spans = m.turnAt === undefined ? m.spans : addTurnSpan(m, m.turnAt, at)
-    return { ...m, spans, turnId: undefined, turnAt: undefined }
+    return { ...m, spans, turnId: undefined, turnAt: undefined, waits: undefined }
   }
   return { ...m, spans: addTurnSpan(m, at - Math.max(0, durationMs || 0), at) }
 }
 
 // The main thread's turn opens a span; one still open from another turn,
 // whose end never came, is dropped, never stretched over the wait.
-const openTurn = (m: Main, turnId: string, at: number): Main => (m.turnId === turnId ? m : { ...m, turnId, turnAt: at })
+const openTurn = (m: Main, turnId: string, at: number): Main => (m.turnId === turnId ? m : { ...m, turnId, turnAt: at, waits: undefined })
 
 // While the main thread's turn waits on the person (a question, a plan to
 // approve) or on a subagent it started in the foreground, its span closes and
 // reopens when the call returns. The subagent's own time counts in its row
 // and in the total.
 const WAIT_TOOLS = ['AskUserQuestion', 'ExitPlanMode', 'Agent', 'Task'] as const
-const pauseTurn = (m: Main, at: number): Main =>
-  m.turnId === undefined || m.turnAt === undefined ? m : { ...m, spans: addTurnSpan(m, m.turnAt, at), turnAt: undefined }
-const resumeTurn = (m: Main, turnId: string, at: number): Main =>
-  m.turnId === turnId && m.turnAt === undefined ? { ...m, turnAt: Math.max(at, m.spans?.[m.spans.length - 1]?.[1] ?? at) } : m
+// Calls in parallel: the span reopens only when the last of them returns.
+const pauseTurn = (m: Main, turnId: string, at: number): Main => {
+  if (m.turnId !== turnId) return m
+  const waits = (m.waits ?? 0) + 1
+  return m.turnAt === undefined ? { ...m, waits } : { ...m, waits, spans: addTurnSpan(m, m.turnAt, at), turnAt: undefined }
+}
+const resumeTurn = (m: Main, turnId: string, at: number): Main => {
+  if (m.turnId !== turnId) return m
+  const waits = Math.max(0, (m.waits ?? 0) - 1)
+  if (waits > 0 || m.turnAt !== undefined) return { ...m, waits }
+  return { ...m, waits: undefined, turnAt: Math.max(at, m.spans?.[m.spans.length - 1]?.[1] ?? at) }
+}
 
 // Main-thread turns already ended: a start heard after its end opens nothing.
 const endedTurns = new Set<string>()
@@ -1374,7 +1383,7 @@ const SNAP_DEFAULT_DAYS = 30
 const SNAP_END_MIN_MS = 300
 const MAX_RUNS = 200
 
-type SavedMain = Pick<Main, 'model' | 'effort' | 'tokens' | 'inputTokens' | 'outputTokens' | 'costUsd' | 'isCostRestored' | 'spans'>
+type SavedMain = Pick<Main, 'model' | 'effort' | 'tokens' | 'inputTokens' | 'outputTokens' | 'costUsd' | 'isCostRestored' | 'spans' | 'isTurnsRebuilt'>
 type Snapshot = { v: typeof SNAP_VERSION; savedAt: number; agents: AgentRun[]; main: SavedMain; expanded: string[] }
 
 // Something a snapshot holds may have changed since the last write. True at
@@ -1514,6 +1523,7 @@ const snapshotOf = (v: unknown): Snapshot | undefined => {
       costUsd,
       isCostRestored: m.isCostRestored === true ? true : undefined,
       spans: mainSpans,
+      isTurnsRebuilt: m.isTurnsRebuilt === true ? true : undefined,
     },
     expanded,
   }
@@ -1552,7 +1562,13 @@ async function ensureSession($: EngineInterface): Promise<void> {
 }
 
 async function restoreSession($: EngineInterface, id: string): Promise<void> {
-  if ((await read($, main)).sessionId === id) return
+  const current = await read($, main)
+  if (current.sessionId === id) {
+    // A hot reload: the atoms are this session's already. A copy that never
+    // read the main thread's turns back (before 0.9.8): read them now.
+    if (!current.isTurnsRebuilt) void rebuildTurns($, id, await $.clock.now()).catch(() => undefined)
+    return
+  }
   const snap = await readSnapshot($, id)
   const engineCost = (await $.session.usage().catch(() => undefined))?.cost?.usd ?? 0
   // No request of this process has run yet: the transcript holds all before it.
@@ -1564,7 +1580,7 @@ async function restoreSession($: EngineInterface, id: string): Promise<void> {
     base = undefined
     if (was.sessionId === id) return was
     // Time measured under another session never carries over.
-    const prev = was.sessionId === undefined ? was : { ...was, spans: undefined, turnId: undefined, turnAt: undefined }
+    const prev = was.sessionId === undefined ? was : { ...was, spans: undefined, turnId: undefined, turnAt: undefined, waits: undefined, isTurnsRebuilt: undefined }
     if (snap) {
       isRestored = true
       if (snap.main.isCostRestored) base = snap.main
@@ -1580,6 +1596,7 @@ async function restoreSession($: EngineInterface, id: string): Promise<void> {
         costUsd: prev.costUsd + snap.main.costUsd,
         isCostRestored: snap.main.isCostRestored,
         spans: joinSpans(snap.main.spans, prev.spans),
+        isTurnsRebuilt: snap.main.isTurnsRebuilt,
       }
     }
     const isEstimate = engineCost > 0 && prev.tokens === 0 && prev.costUsd === 0
@@ -1589,7 +1606,7 @@ async function restoreSession($: EngineInterface, id: string): Promise<void> {
   })
   if (base) void rebuildSession($, id, base, cutAt).catch(() => undefined)
   // A snapshot from before the main thread's time was kept: its turns come from the transcript.
-  else if (snap && snap.main.spans === undefined) void rebuildTurns($, id, cutAt).catch(() => undefined)
+  else if (snap && !snap.main.isTurnsRebuilt) void rebuildTurns($, id, cutAt).catch(() => undefined)
   if (!isRestored || !snap) return
   const { agents: runs, savedAt, expanded } = snap
   await update($, agents, list => {
@@ -1622,7 +1639,7 @@ async function persist($: EngineInterface, id?: string): Promise<void> {
     v: SNAP_VERSION,
     savedAt,
     agents: list,
-    main: { model: m.model, effort: m.effort, tokens: m.tokens, inputTokens: m.inputTokens, outputTokens: m.outputTokens, costUsd: m.costUsd, isCostRestored: m.isCostRestored, spans: turns },
+    main: { model: m.model, effort: m.effort, tokens: m.tokens, inputTokens: m.inputTokens, outputTokens: m.outputTokens, costUsd: m.costUsd, isCostRestored: m.isCostRestored, spans: turns, isTurnsRebuilt: m.isTurnsRebuilt },
     expanded: p.expanded ?? [],
   }
   try {
@@ -1703,7 +1720,14 @@ type Request = { readonly model: string; readonly usage: Usage; readonly effort?
  * an answer (with a tool call, or one that waits on the person or on a
  * subagent), or a tool's result.
  */
-type TurnMark = { readonly at: number; readonly kind: 'open' | 'answer' | 'result'; readonly isCall?: boolean; readonly isWait?: boolean }
+type TurnMark = {
+  readonly at: number
+  readonly kind: 'open' | 'answer' | 'result'
+  /** An answer that calls a tool. */
+  readonly isCall?: boolean
+  /** An answer's calls that wait on the person or on a subagent, or the calls a result answers. */
+  readonly ids?: readonly string[]
+}
 type Thread = { readonly requests: Map<string, Request>; readonly marks: TurnMark[]; firstAt?: number; originId?: string }
 /** How a run ended, as a task notification said it. */
 type Notice = { readonly agentId: string; readonly status: AgentStatus; readonly at: number }
@@ -1849,7 +1873,8 @@ async function readThread(
     // without parsing the row (the row's own comes before its tool's output).
     if (isResult) {
       const at = timeOf(RESULT_TIME.exec(line)?.[1])
-      if (at !== undefined && at < cutAt && !line.includes('"isSidechain":true')) thread.marks.push({ at, kind: 'result' })
+      const ids = [...line.matchAll(ANSWERED)].flatMap(([, id]) => (id ? [id] : []))
+      if (at !== undefined && at < cutAt && !line.includes('"isSidechain":true')) thread.marks.push({ at, kind: 'result', ids })
     }
     if (!isStart && !isRequest && !isNotice && !isTurn) return true
     const row = parsed(line)
@@ -1859,11 +1884,15 @@ async function readThread(
       if (at === undefined) return false
       if (at < cutAt) thread.marks.push({ at, kind: 'open' })
     }
-    if (isMain && isRequest && row.type === 'assistant' && row.isSidechain !== true && row.isApiErrorMessage !== true) {
+    // An engine's own answer (`<synthetic>`, as after an interruption) marks no work.
+    const message = isRecord(row.message) ? row.message : undefined
+    if (isMain && isRequest && row.type === 'assistant' && row.isSidechain !== true && row.isApiErrorMessage !== true && message?.model !== '<synthetic>') {
       const at = timeOf(row.timestamp)
-      const isCall = line.includes('"type":"tool_use"')
-      const isWait = isCall && WAIT_TOOLS.some(name => line.includes(`"name":"${name}"`))
-      if (at !== undefined && at < cutAt) thread.marks.push({ at, kind: 'answer', isCall, isWait })
+      const calls = (Array.isArray(message?.content) ? message.content : []).filter(
+        (b): b is Record<string, unknown> => isRecord(b) && b.type === 'tool_use',
+      )
+      const ids = calls.flatMap(b => (typeof b.id === 'string' && WAIT_TOOLS.some(name => name === b.name) ? [b.id] : []))
+      if (at !== undefined && at < cutAt) thread.marks.push({ at, kind: 'answer', isCall: calls.length > 0, ids })
     }
     if (isStart) {
       thread.firstAt = timeOf(row.timestamp)
@@ -1949,8 +1978,10 @@ const workSpans = (startedAt: number, times: readonly number[]): [number, number
 
 // The main thread's turns from its file. A span opens at the row that opened
 // a turn and ends at its last answer or tool result, so the wait for the next
-// message is left out, and a turn with nothing after its opening row too. Within a turn it is cut:
-// - from an answer that waits on the person or on a subagent to its result;
+// message is left out, and a turn with nothing after its opening row too.
+// The engine's own answers (`<synthetic>`) are no work. Within a turn it is cut:
+// - from an answer whose calls wait on the person or on a subagent until the
+//   last of those calls has its result, however many run in parallel;
 // - before an answer that comes more than IDLE_GAP_MS after a result, a row
 //   that opened a turn or an answer with no tool call: a turn that went on
 //   with no row of its own (a fork resumed hours later). A long tool call,
@@ -1962,7 +1993,8 @@ const turnSpans = (marks: readonly TurnMark[]): [number, number][] => {
   let start: number | undefined
   let end: number | undefined
   let prev: TurnMark | undefined
-  let isWaiting = false
+  // Calls that wait and have no result yet: the span stays shut until none is left.
+  const waiting = new Set<string>()
   const close = (): void => {
     if (start !== undefined && end !== undefined) spans.push([start, end])
     start = undefined
@@ -1972,23 +2004,29 @@ const turnSpans = (marks: readonly TurnMark[]): [number, number][] => {
     if (mark.kind === 'open') {
       close()
       start = mark.at
-      isWaiting = false
+      waiting.clear()
     } else if (mark.kind === 'result') {
-      if (isWaiting) {
+      const wasWaiting = waiting.size > 0
+      for (const id of mark.ids ?? []) waiting.delete(id)
+      if (wasWaiting && waiting.size === 0) {
         close()
         start = mark.at
-        isWaiting = false
+        end = mark.at
+      } else if (!wasWaiting && start !== undefined) {
+        // A tool's work counts up to its result.
+        end = Math.max(end ?? mark.at, mark.at)
       }
-      // A tool's work counts up to its result.
-      if (start !== undefined) end = Math.max(end ?? mark.at, mark.at)
+    } else if (waiting.size > 0) {
+      // Another call of the same answer, written while the wait goes on.
+      for (const id of mark.ids ?? []) waiting.add(id)
     } else {
-      const isIdle = prev !== undefined && mark.at - prev.at > IDLE_GAP_MS && prev.kind !== 'open' && !(prev.kind === 'answer' && prev.isCall)
+      const isIdle = prev !== undefined && mark.at - prev.at > IDLE_GAP_MS && !(prev.kind === 'answer' && prev.isCall)
       if (start === undefined || isIdle) {
         close()
         start = mark.at
       }
       end = mark.at
-      isWaiting = mark.isWait === true
+      for (const id of mark.ids ?? []) waiting.add(id)
     }
     prev = mark
   }
@@ -2116,25 +2154,32 @@ async function rebuildSession($: EngineInterface, id: string, base: Figures, cut
           isCostRestored: undefined,
           // The rebuilt turns, then the ones the live hooks saw after the cut.
           spans: joinSpans(history.main.spans, afterCut(prev.spans, cutAt)),
+          isTurnsRebuilt: true,
         },
   )
   markDirty()
 }
 
-// The main thread's turns of a session saved before they were kept, read back
-// from its transcript files as a rebuild reads them, once per session in this
-// module copy. Only the turns change: the snapshot's figures stay as they were.
-// Nothing changes on any surprise, as for a rebuild.
+// The main thread's turns of a session whose panel never read them back
+// (saved or loaded before 0.9.8), from its main transcript file alone. They
+// take the place of every span before `cutAt`, kept or not; the ones after it
+// stay. The figures stay as they were. On any surprise nothing changes and the
+// mark stays off, so the next resume or reload tries again; once per session
+// and module copy.
 const turnsRebuilt = new Set<string>()
 async function rebuildTurns($: EngineInterface, id: string, cutAt: number): Promise<void> {
   if (turnsRebuilt.has(id)) return
   turnsRebuilt.add(id)
-  const history = await readHistory($, id, cutAt)
-  if (!history || history === NO_TRANSCRIPT) return
+  const { transcriptPath: path } = await $.session.info()
+  if (!path.endsWith(`/${id}.jsonl`) || !(await $.fs.exists(path))) return
+  const size = (await $.fs.stat(path)).size
+  if (size === 0 || size > REBUILD_MAX_BYTES) return
+  const until = (await $.clock.now()) + REBUILD_MAX_MS
+  const thread = await readThread($, { path, size }, cutAt, until, { notices: [], answered: new Set() })
+  if (!thread) return
+  const spans = turnSpans(thread.marks)
   await update($, main, prev =>
-    prev.sessionId !== id || (prev.spans !== undefined && prev.spans.some(([s]) => s < cutAt))
-      ? prev
-      : { ...prev, spans: joinSpans(history.main.spans, afterCut(prev.spans, cutAt)) ?? [] },
+    prev.sessionId !== id ? prev : { ...prev, spans: joinSpans(spans, afterCut(prev.spans, cutAt)) ?? [], isTurnsRebuilt: true },
   )
   markDirty()
 }
@@ -2325,7 +2370,7 @@ export const register: Register = on => {
       const turnId = e.agentId === undefined ? (await read($, main)).turnId : undefined
       if (turnId === undefined) return next(e)
       const pausedAt = await $.clock.now()
-      await update($, main, prev => pauseTurn(prev, pausedAt))
+      await update($, main, prev => pauseTurn(prev, turnId, pausedAt))
       markDirty()
       try {
         return await next(e)

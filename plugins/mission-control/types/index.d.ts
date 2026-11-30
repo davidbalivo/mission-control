@@ -98,6 +98,13 @@ export type Main = {
    * turn waits on the person or on a subagent (a pause). Not saved.
    */
   turnAt?: number
+  /** How many calls of that turn still wait (a pause lasts until none does). Not saved. */
+  waits?: number
+  /**
+   * True once the main thread's turns from before this panel kept them were
+   * read back from the transcript, or never needed it. Saved.
+   */
+  isTurnsRebuilt?: boolean
   /** Empty off a subscription or before the first reading. */
   limits: Limit[]
   /** The session these figures belong to; absent until the panel checked it. */

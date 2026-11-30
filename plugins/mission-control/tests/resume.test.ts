@@ -476,6 +476,28 @@ test('a start heard after its own end opens nothing', async ($, on) => {
   expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:10')
 })
 
+test('main-thread calls waiting in parallel keep the turn paused until the last returns', async ($, on) => {
+  const { clock } = world(on)
+  mainTurns(on)
+  on('tool.call', async (_, e) => {
+    await clock.sleep(Number((e as { ms?: number }).ms ?? 0))
+    return { result: 'ok' }
+  })
+  await start($)
+  await startTurn($, 'm1')
+  await clock.advance(5_000)
+  const first = $.tool.call({ tool: 'Agent', ms: 3_000 } as never)
+  const second = $.tool.call({ tool: 'Agent', ms: 9_000 } as never)
+  await clock.settle()
+  await clock.advance(9_000)
+  await Promise.all([first, second])
+  await clock.advance(5_000)
+  await endTurn($, 'm1', 19_000)
+
+  // 5 s before the calls and 5 s after the last one: not the 6 s the second ran alone.
+  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:10')
+})
+
 for (const tool of ['AskUserQuestion', 'Agent'] as const) {
   test(`a main-thread ${tool} call pauses the turn while it waits`, async ($, on) => {
     const { clock } = world(on)
@@ -1227,6 +1249,92 @@ test('a rebuilt turn leaves out the wait for the person to answer a question', a
   expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 0:30')
 })
 
+test('a hot reload from a copy that kept no turns takes them from the transcript', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  // The state as an older copy of the module left it: this session's, with no turns.
+  const held = new Map<string, { value: unknown; version: number }>([
+    ['main', { value: { sessionId: SESSION, model: 'claude-opus-5-5', tokens: 2_000_000, inputTokens: 1_900_000, outputTokens: 100_000, costUsd: 12.5, limits: [] }, version: 1 }],
+  ])
+  on('state.get', (_, e) => ({ value: held.get(e.key) ?? { value: undefined, version: 0 } }) as never)
+  on('state.set', (_, e) => {
+    const cur = held.get(e.key) ?? { value: undefined, version: 0 }
+    held.set(e.key, { value: JSON.parse(JSON.stringify(e.value)), version: cur.version + 1 })
+    return { value: { isSet: true, version: cur.version + 1 } } as never
+  })
+  transcripts(on, files())
+  await rebuiltStart($, clock)
+
+  // The figures stay as they were; the turn's 21 s come from the file.
+  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:21')
+})
+
+test('a snapshot from 0.9.7, with live turns only, takes the earlier ones from the transcript', async ($, on) => {
+  // 0.9.7 kept the 5 s of one turn after its reload; the turn before it, in the file, is missing.
+  const main = { model: 'claude-opus-5-5', tokens: 2_000_000, inputTokens: 1_900_000, outputTokens: 100_000, costUsd: 12.5, spans: [[NOW - 50_000, NOW - 45_000]] }
+  const { clock } = world(on, { stored: { 'session:s1': snapshot({ main }) } })
+  transcripts(on, files({ [MAIN]: lines(prompt({ ms: 120_000 }), answer({ request: 'r1', ms: 100_000 }), prompt({ ms: 50_000 }), answer({ request: 'r2', ms: 45_000 })) }))
+  await rebuiltStart($, clock)
+
+  // 20 s and 5 s from the file, which holds the live turn too: counted once.
+  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:25')
+})
+
+test("the main thread's turns are read back even when a subagent's meta is missing", async ($, on) => {
+  const { clock } = world(on, { stored: { 'session:s1': snapshot() } })
+  const { [`${SUBS}/agent-a1.meta.json`]: _m, ...rest } = files()
+  const { reads } = transcripts(on, rest)
+  await rebuiltStart($, clock)
+
+  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:21')
+  // Only the main file is read for the turns.
+  expect(reads().every(r => r.startsWith(`read ${MAIN} `))).toBe(true)
+})
+
+test('rebuilt parallel waits stay cut until the last one returns', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const H = 3_600_000
+  transcripts(
+    on,
+    files({
+      // 10 s, then a subagent and a read at once: the read returns at once, the subagent after an hour. Then 20 s.
+      [MAIN]: lines(
+        prompt({ ms: 2 * H }),
+        callRow('r1', 2 * H - 10_000, 'Agent'),
+        callRow('r2', 2 * H - 10_000, 'Read'),
+        toolResult('toolu_r2', 2 * H - 11_000),
+        toolResult('toolu_r1', H),
+        answer({ request: 'r3', ms: H - 20_000 }),
+      ),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  expect(await usageOf($)).toContain('Main thread $12.0, 3.0M tokens, 0:30')
+})
+
+test('a rebuilt interruption leaves out the wait before the next message', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const H = 3_600_000
+  const interrupted = JSON.stringify({ type: 'user', timestamp: ago(5 * H - 21_000), sessionId: SESSION, message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } })
+  transcripts(
+    on,
+    files({
+      // A turn of 20 s, Esc, five hours, the engine's own answer, then a turn of 30 s.
+      [MAIN]: lines(
+        prompt({ ms: 5 * H }),
+        answer({ request: 'r1', ms: 5 * H - 20_000 }),
+        interrupted,
+        answer({ request: 'r9', ms: 60_000, model: '<synthetic>' }),
+        prompt({ ms: 60_000 }),
+        answer({ request: 'r2', ms: 30_000 }),
+      ),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 0:50')
+})
+
 test('a second start in the process reads nothing again', async ($, on) => {
   const { clock } = world(on, { cost: 3.25 })
   const { reads } = transcripts(on, files())
@@ -1238,8 +1346,8 @@ test('a second start in the process reads nothing again', async ($, on) => {
   expect(reads()).toHaveLength(first)
 })
 
-test('a snapshot with its turns and no estimate mark reads no transcript', async ($, on) => {
-  const main = { model: 'claude-opus-5-5', tokens: 2_000_000, inputTokens: 1_900_000, outputTokens: 100_000, costUsd: 12.5, spans: [[NOW - 90_000, NOW - 60_000]] }
+test('a snapshot whose turns were read back and no estimate mark reads no transcript', async ($, on) => {
+  const main = { model: 'claude-opus-5-5', tokens: 2_000_000, inputTokens: 1_900_000, outputTokens: 100_000, costUsd: 12.5, spans: [[NOW - 90_000, NOW - 60_000]], isTurnsRebuilt: true }
   const { clock } = world(on, { stored: { 'session:s1': snapshot({ main }) } })
   const { reads } = transcripts(on, files())
   await rebuiltStart($, clock)
