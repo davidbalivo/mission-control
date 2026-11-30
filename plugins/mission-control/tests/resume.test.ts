@@ -196,8 +196,37 @@ test('the subagents total time is the time some run was working', async ($, on) 
   await start($)
 
   // 1 minute alone, then 1:30 with two runs overlapping. Not 2:59:30 from first start to last end.
-  const total = (await alts($)).find(a => a.startsWith('Subagents:'))
-  expect(total).toMatch(/, 2:30$/)
+  expect(await totalOf($)).toMatch(/, 2:30$/)
+})
+
+test('the usage table sums the main thread and the subagents', async ($, on) => {
+  world(on, { stored: { 'session:s1': snapshot() } })
+  await start($)
+
+  // Main thread $12.5 and 2.0M tokens, one subagent $4.00 and 1.0M tokens.
+  expect(await usageOf($)).toBe('Usage: Main thread $12.5, 2.0M tokens; Subagents $4.00, 1.0M tokens, 0:30; Total $16.5, 3.0M tokens')
+  // Only the total's cost is teal.
+  const source = await rowSource($, 'Usage')
+  expect(source.match(/class="mvC"[^>]*>[^<]*</g)?.map(m => m.slice(m.lastIndexOf('>') + 1, -1))).toEqual(['$16.5'])
+})
+
+test('before any subagent the table holds the main thread alone, its cost teal', async ($, on) => {
+  world(on, { stored: { 'session:s1': snapshot({ agents: [] }) } })
+  await start($)
+
+  expect(await usageOf($)).toBe('Usage: Main thread $12.5, 2.0M tokens')
+  const source = await rowSource($, 'Usage')
+  expect(source.match(/class="mvC"[^>]*>[^<]*</g)?.map(m => m.slice(m.lastIndexOf('>') + 1, -1))).toEqual(['$12.5'])
+  expect(source).not.toContain('Subagents')
+})
+
+test('a total over a restored estimate keeps its mark', async ($, on) => {
+  const restored = snapshot({ main: { model: 'claude-opus-5-5', tokens: 0, inputTokens: 0, outputTokens: 0, costUsd: 3.25, isCostRestored: true } })
+  world(on, { stored: { 'session:s1': restored } })
+  transcripts(on, {})
+  await start($)
+
+  expect(await usageOf($)).toContain('Total ~$7.25, 1.0M tokens')
 })
 
 // The drawing of the row titled `title`: its time is drawn, not said in its alt text.
@@ -208,7 +237,9 @@ const rowSource = async ($: Engine, title: string): Promise<string> => {
   return String(rows.find(r => String(r.props.alt).startsWith(`${title}:`))?.props.source ?? '')
 }
 
-const totalOf = async ($: Engine): Promise<string | undefined> => (await alts($)).find(a => a.startsWith('Subagents:'))
+// The usage table's alt text, and the subagents' part of it.
+const usageOf = async ($: Engine): Promise<string | undefined> => (await alts($)).find(a => a.startsWith('Usage:'))
+const totalOf = async ($: Engine): Promise<string | undefined> => (await usageOf($))?.split('; ').find(p => p.startsWith('Subagents '))
 
 const spawnA1 = async ($: Engine): Promise<void> => {
   await $.agent.spawn({

@@ -32,6 +32,8 @@ const S = {
   repo: 'Repo',
   mainThread: 'Main thread',
   subagents: 'Subagents',
+  usage: 'Usage',
+  total: 'Total',
   context: 'Context',
   cost: 'Cost',
   tokens: 'Tokens',
@@ -509,9 +511,9 @@ const familiesOf = (list: AgentRun[]): Family[] => {
 // Text passes 4.5:1 and marks 3:1 on #FFFFFF / #1F1F1E. `.cR` running, `.cF`
 // failed, `.cG` `.cW` `.cO` `.cF` the header's context by level (green, amber,
 // orange, red), `.bf` an agent's body (`--b`), `.card` the usage card's soft fill.
-// Metrics: `.mvC` cost in a muted teal, the only colored figure on a row; time,
-// context and tokens in the grey `.ml`; the words `ctx`, `in`, `out` and the
-// agent type lighter still, `.mk`
+// Metrics: `.mvC` teal only for the session's total cost in the usage table;
+// every other cost, time, context and tokens in the grey `.ml`; the words
+// `ctx`, `in`, `out` and the agent type lighter still, `.mk`
 // (about 2.6:1, below 4.5:1 on purpose: they name columns the values explain).
 const BODY_COLORS: [string, string][] = [
   ['#C96442', '#D97757'],
@@ -727,7 +729,7 @@ const spaced = (groups: Figure[][], maxW: number, y: number, size = SIZE): strin
 // takes that room as its right margin outside plus PAD inside, and mirrors both
 // on the left, so the right side keeps the agent rows' columns.
 // Main thread: two rows mirrored around the context bar. On the left the model
-// over the cost and tokens; on the right two columns that share the agent rows'
+// over the tokens sent and generated; on the right two columns that share the agent rows'
 // cost and time edges: the context percentage over one limit, the context
 // tokens over the other. Everything ends on the time column.
 const PAD = 12
@@ -795,18 +797,9 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
   const barW = c3 - x0
   const fill = Math.round((barW * Math.min(100, pct)) / 100)
 
-  // Row 2, left: the cost, then the tokens, then sent and generated; a group
-  // that does not fit is left out whole, the last first.
-  const cost = mainCost(m)
-  const figures = spaced(
-    [
-      [{ w: boldWidth(cost, SIZE_KEY), body: `<tspan class="mvC" font-size="${SIZE_KEY}" font-weight="600">${xml(cost)}</tspan>` }],
-      [labelled(fmtTokens(m.tokens), S.tokensWord, 'after')],
-      [labelled(fmtTokens(m.inputTokens), 'in'), labelled(fmtTokens(m.outputTokens), 'out')],
-    ],
-    leftW,
-    Y_ROW2,
-  )
+  // Row 2, left: tokens sent and generated. The cost and the token total sit
+  // in the usage table below, beside the subagents' and the session's.
+  const figures = spaced([[labelled(fmtTokens(m.inputTokens), 'in'), labelled(fmtTokens(m.outputTokens), 'out')]], leftW, Y_ROW2)
 
   // Row 2, right: the limits on the time column, then the cost column.
   const limits = limitsOf(m.limits)
@@ -830,26 +823,52 @@ ${limits}`,
   )
 }
 
-// The subagents' sums, the card's second section: the title SECTION_GAP below
-// the main thread's last row, with the column labels on its line while 24 px
-// stay between them, else LABELS_DROP lower; the values TITLE_GAP below the
-// labels, on the agent rows' columns; then the card's rounded bottom. Left of
-// the values, how many runs there are, then how many still work and how many
-// failed. Figures take the main thread's sizes: SIZE, and SIZE_KEY for the cost.
+// The session's usage, the card's second section: a small table with the main
+// thread, the subagents and their total under a rule. Before any subagent the
+// table holds the main thread alone, its cost then the session's, in teal.
+// The title SECTION_GAP below the main thread's last row, with the column
+// labels on its line while 24 px stay between them, else LABELS_DROP lower;
+// the first row TITLE_GAP below the labels, the next ones USAGE_LINE apart, on
+// the agent rows' columns; then the card's rounded bottom. The subagents' row
+// names how many runs there are, then how many still work and how many failed.
+// The parts' figures in the grey `.ml` at SIZE; the total bold, and its cost
+// the table's only colored figure, one step larger, as the main thread's alone.
 const SUB_TITLE = Y_ROW2 + SECTION_GAP - HEADER_H
 const LABELS_DROP = 19
+const USAGE_LINE = 22
+// The rule sits RULE_ABOVE under the subagents' row; the total USAGE_LINE under the rule.
+const RULE_ABOVE = 13
+const SIZE_TOTAL = 14
 const labelsDrop = (W: number): number => {
   const [c1] = rowEdges(W)
-  return cardInset() + PAD + titleWidth(S.subagents) + 24 <= c1 - textWidth(S.tokens, 11) ? 0 : LABELS_DROP
+  return cardInset() + PAD + titleWidth(S.usage) + 24 <= c1 - textWidth(S.tokens, 11) ? 0 : LABELS_DROP
 }
-const cardBottom = (W: number): number => SUB_TITLE + labelsDrop(W) + TITLE_GAP + CARD_PAD_BOTTOM
-const subagentsHeight = (W: number): number => cardBottom(W) + CARD_GAP_BELOW
-const subagentsSvg = (W: number, t: ReturnType<typeof totals>, list: readonly AgentRun[]): string => {
-  const [c1, c2, c3] = rowEdges(W)
-  const H = subagentsHeight(W)
-  const bottom = cardBottom(W)
+const hasSubagents = (list: readonly AgentRun[]): boolean => list.length > 0
+const usageRows = (W: number) => {
   const yLab = SUB_TITLE + labelsDrop(W)
-  const yVal = yLab + TITLE_GAP
+  const yMain = yLab + TITLE_GAP
+  const ySub = yMain + USAGE_LINE
+  const yRule = ySub + RULE_ABOVE
+  const yTotal = yRule + USAGE_LINE - 4
+  return { yLab, yMain, ySub, yRule, yTotal }
+}
+const cardBottom = (W: number, list: readonly AgentRun[]): number => {
+  const y = usageRows(W)
+  return (hasSubagents(list) ? y.yTotal : y.yMain) + CARD_PAD_BOTTOM
+}
+const usageHeight = (W: number, list: readonly AgentRun[]): number => cardBottom(W, list) + CARD_GAP_BELOW
+
+/** The session's sums: the main thread's and the subagents'. `~` while the main thread's cost is restored. */
+const sessionTotal = (m: Main, t: ReturnType<typeof totals>): { cost: string; tokens: number } => ({
+  cost: `${m.isCostRestored ? '~' : ''}${fmtCost(m.costUsd + t.cost)}`,
+  tokens: m.tokens + t.tokens,
+})
+
+const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readonly AgentRun[]): string => {
+  const [c1, c2, c3] = rowEdges(W)
+  const H = usageHeight(W, list)
+  const bottom = cardBottom(W, list)
+  const { yLab, yMain, ySub, yRule, yTotal } = usageRows(W)
   const cx = cardInset()
   // The card's right edge, cx from the panel's, as on the left.
   const cardW = W - cx
@@ -857,28 +876,62 @@ const subagentsSvg = (W: number, t: ReturnType<typeof totals>, list: readonly Ag
   const running = list.filter(a => a.status === 'running').length
   const failed = list.filter(a => a.status === 'failed').length
   const tokens = fmtTokens(t.tokens)
+  const name = (word: string): Figure => ({ w: textWidth(word, SIZE), body: `<tspan class="s">${xml(word)}</tspan>` })
   // A failed count keeps the red of the failed mark.
   const failedFigure: Figure = {
     w: textWidth(`${failed} ${S.isFailed}`, SIZE),
     body: `<tspan class="cF">${failed}</tspan> <tspan class="mk">${S.isFailed}</tspan>`,
   }
-  const counts = spaced(
+  const subName = spaced(
     [
+      [name(S.subagents)],
       [labelled(String(list.length), list.length === 1 ? S.agent : S.agents, 'after')],
       running ? [labelled(String(running), S.isRunning, 'after')] : [],
       failed ? [failedFigure] : [],
     ].filter(g => g.length),
     c1 - x0 - textWidth(tokens, SIZE) - 16,
-    yVal,
+    ySub,
   )
+  const isAlone = !hasSubagents(list)
+  const mainRow =
+    svgText(x0, yMain, SIZE, 's', xml(S.mainThread)) +
+    svgText(c1, yMain, SIZE, 'ml', xml(fmtTokens(m.tokens)), END) +
+    (isAlone ? svgText(c2, yMain, SIZE_TOTAL, 'mvC', xml(mainCost(m)), END + BOLD) : svgText(c2, yMain, SIZE, 'ml', xml(mainCost(m)), END))
+  const subRow = isAlone
+    ? ''
+    : `<g transform="translate(${x0},0)">${subName}</g>` +
+      svgText(c1, ySub, SIZE, 'ml', xml(tokens), END) +
+      svgText(c2, ySub, SIZE, 'ml', xml(fmtCost(t.cost)), END) +
+      svgText(c3, ySub, SIZE, 'ml', xml(fmtTime(t.time)), END)
+  const sum = sessionTotal(m, t)
+  const totalRow = !isAlone
+    ? `<rect class="k" x="${x0}" y="${yRule}" width="${c3 - x0}" height="1"/>` +
+      svgText(x0, yTotal, SIZE, 's', xml(S.total), BOLD) +
+      svgText(c1, yTotal, SIZE, 's', xml(fmtTokens(sum.tokens)), END + BOLD) +
+      svgText(c2, yTotal, SIZE_TOTAL, 'mvC', xml(sum.cost), END + BOLD)
+    : ''
   return svg(
     W,
     H,
     `<path class="card" d="M${cx} 0H${cardW}V${bottom - CARD_R}a${CARD_R} ${CARD_R} 0 0 1 -${CARD_R} ${CARD_R}H${cx + CARD_R}a${CARD_R} ${CARD_R} 0 0 1 -${CARD_R} -${CARD_R}Z"/>
-${sectionTitle(x0, SUB_TITLE, S.subagents)}
+${sectionTitle(x0, SUB_TITLE, S.usage)}
 ${svgText(c1, yLab, 11, 'mk', S.tokens, END)}${svgText(c2, yLab, 11, 'mk', S.cost, END)}${svgText(c3, yLab, 11, 'mk', S.time, END)}
-<g transform="translate(${x0},0)">${counts}</g>${svgText(c1, yVal, SIZE, 'ml', xml(tokens), END)}${svgText(c2, yVal, SIZE_KEY, 'mvC', xml(fmtCost(t.cost)), END + BOLD)}${svgText(c3, yVal, SIZE, 'ml', xml(fmtTime(t.time)), END)}`,
+${mainRow}${subRow}${totalRow}`,
   )
+}
+
+// The usage table in words: for a screen reader.
+const usageAlt = (m: Main, t: ReturnType<typeof totals>, list: readonly AgentRun[]): string => {
+  const sum = sessionTotal(m, t)
+  return [
+    `${S.usage}: ${S.mainThread} ${mainCost(m)}, ${fmtTokens(m.tokens)} ${S.tokensWord}`,
+    ...(hasSubagents(list)
+      ? [
+          `${S.subagents} ${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} ${S.tokensWord}, ${fmtTime(t.time)}`,
+          `${S.total} ${sum.cost}, ${fmtTokens(sum.tokens)} ${S.tokensWord}`,
+        ]
+      : []),
+  ].join('; ')
 }
 
 // A line of the list in 11 px and the `.mk` grey of `ctx`, `in` and `out`:
@@ -1047,7 +1100,7 @@ const agentSvg = (W: number, row: TreeRow, at: number, bodyIdx: number, isFold =
       H,
       `${lines.join('')}${crabSvg}
 ${text(x0, y ?? 0, size, 's', title, ' font-weight="500"')}
-${text(c2, y ?? 0, 11, 'mvC', xml(cost), `${end} font-weight="600"`)}${cell(c3, y ?? 0, 11, 'ml', xml(time))}
+${text(c2, y ?? 0, 11, 'ml', xml(cost), `${end} font-weight="600"`)}${cell(c3, y ?? 0, 11, 'ml', xml(time))}
 ${mark}${groupEnd}`,
     )
   }
@@ -1057,10 +1110,10 @@ ${mark}${groupEnd}`,
   const [titleSize, s1] = isSub ? [11, 11] : [12, 12]
   const [r1 = 0, r2 = 0, r3 = 0] = baselines(H, 3, g.gap)
   // Tokens: the total bare, then sent and generated, each after its label. Only
-  // cost, context percentage and time stand out; the rest share the labels' grey.
+  // cost and context percentage stand out, bold; the rest share the labels' grey.
   const labelled = (label: string, v: string): string => `<tspan class="mk">${label}</tspan> ${xml(v)}`
   const metrics = [
-    text(c2, r1, s1, 'mvC', xml(cost), `${end} font-weight="600"`),
+    text(c2, r1, s1, 'ml', xml(cost), `${end} font-weight="600"`),
     cell(c3, r1, s1, 'ml', xml(time)),
     cell(c1, r2, 11, 'mk', 'ctx'),
     text(c2, r2, 11, 'ml', `${ctx}%`, `${end} font-weight="600"`),
@@ -2198,7 +2251,6 @@ export const register: Register = on => {
       />
     )
     const isEmpty = list.length === 0
-    const summary = `${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} ${S.tokensWord}, ${fmtTime(t.time)}`
 
     if (e.surface === 'desktop' && 'Svg' in ui) {
       const { Svg } = ui
@@ -2268,7 +2320,7 @@ export const register: Register = on => {
               source={headerSvg(W, where, m)}
               alt={[`${S.repo}: ${where.folder}`, where.path, where.branch, `${S.mainThread}: ${mainModel(m)}`, ...mainSummary(m)].filter(Boolean).join(', ')}
             />
-            <Svg source={subagentsSvg(W, t, list)} alt={`${S.subagents}: ${summary}`} />
+            <Svg source={usageSvg(W, m, t, list)} alt={usageAlt(m, t, list)} />
           </Box>
           {isEmpty && note('empty', S.empty)}
           {runningRows.length > 0 && (
@@ -2341,11 +2393,17 @@ export const register: Register = on => {
           {mainSummary(m).join(' · ')}
         </Text>
         <Box flexDirection="row" justifyContent="space-between" marginTop={1}>
+          {/* Before any subagent the main thread's figures above are the session's. */}
           <Text dimColor wrap="truncate-end">
-            {S.subagents} · {fmtCost(t.cost)} · {fmtTokens(t.tokens)} {S.tokensWord} · {fmtTime(t.time)}
+            {hasSubagents(list) ? `${S.subagents} · ${fmtCost(t.cost)} · ${fmtTokens(t.tokens)} ${S.tokensWord} · ${fmtTime(t.time)}` : ''}
           </Text>
           {toggleCompact}
         </Box>
+        {hasSubagents(list) && (
+          <Text bold wrap="truncate-end">
+            {S.total} · {sessionTotal(m, t).cost} · {fmtTokens(sessionTotal(m, t).tokens)} {S.tokensWord}
+          </Text>
+        )}
         {p.isCompact ? (
           <Text wrap="truncate-end">
             {[...runningRows, ...finishedRows].map(({ a }) => (
