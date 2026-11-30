@@ -994,6 +994,23 @@ const PANE_TOP = 2
 // From 2 columns in a narrow pane to 40 in a very wide one.
 export const sidePadding = (cols: number): number =>
   Math.max(2, Math.min(40, Math.round(cols * 0.04 + Math.max(0, cols - 80) * 0.2)))
+// A wider pane draws everything a little larger: text, crabs, gaps and rows
+// alike. Up to SCALE_FROM px the drawing keeps its own sizes; past it, it grows
+// one step per SCALE_SPAN px, to SCALE_MAX. Each drawing is laid out SCALE
+// times narrower, then boxed at the pane's width, so its columns still line up.
+const SCALE_FROM = 480
+const SCALE_SPAN = 1100
+const SCALE_MAX = 1.35
+const drawScale = (W: number): number => Math.min(SCALE_MAX, Math.max(1, 1 + (W - SCALE_FROM) / SCALE_SPAN))
+// The drawing `s` times its size: the same viewBox in a larger box.
+const scaled = (source: string, s: number): string =>
+  s === 1
+    ? source
+    : source.replace(
+        /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" width="([\d.]+)" height="([\d.]+)"/,
+        (_, w: string, h: string) =>
+          `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(Number(w) * s * 100) / 100}" height="${Math.round(Number(h) * s * 100) / 100}"`,
+      )
 // The metric columns of the rows, and of the header above them, from the pane's width.
 const rowEdges = (W: number): [number, number, number] => metricEdges(W - ARROW_W - ROW_GAP)
 // A foldable row lights while hovered. A translucent grey reads on
@@ -2259,8 +2276,12 @@ export const register: Register = on => {
       // the same right edge, and the side padding stays equal on both sides.
       const cols = Math.max(24, e.props.bodyColumns || 40)
       const pad = sidePadding(cols)
-      const W = Math.max(240, Math.min(1400, Math.round((cols - 2 * pad) * PX_PER_COLUMN)))
-      const note = (key: string, text: string) => <Svg key={key} source={noteSvg(W, text)} alt={text} />
+      const paneW = Math.max(240, Math.min(1400, Math.round((cols - 2 * pad) * PX_PER_COLUMN)))
+      // Every drawing is laid out W wide and boxed `scale` times larger, at paneW.
+      const scale = drawScale(paneW)
+      const W = Math.round(paneW / scale)
+      const fit = (source: string): string => scaled(source, scale)
+      const note = (key: string, text: string) => <Svg key={key} source={fit(noteSvg(W, text))} alt={text} />
 
       // The desktop panel never collapses: no Collapse button, and
       // Finished always shows. A run still working or finished has a Button in
@@ -2295,7 +2316,7 @@ export const register: Register = on => {
         slot(a.id, kept(`${STOP_KEY}${a.id}`, '■', () => void requestStop($, a.id)), a.isStopRequested ? undefined : { backgroundColor: STOP_HOVER })
       const agentRow = (r: TreeRow) => {
         const isFold = isFolded(r.a, p)
-        const art = <Svg source={agentSvg(W, r, at, bodyIndexOf(list, r.a), isFold)} alt={altOf(r, stateOf(r.a))} />
+        const art = <Svg source={fit(agentSvg(W, r, at, bodyIndexOf(list, r.a), isFold))} alt={altOf(r, stateOf(r.a))} />
         return (
           <Box key={r.a.id} flexDirection="column" hover={isFoldable(r.a) ? { backgroundColor: ROW_HOVER } : undefined}>
             {art}
@@ -2317,10 +2338,10 @@ export const register: Register = on => {
         <Box flexDirection="column" gap={PANE_GAP} paddingX={pad} paddingTop={PANE_TOP}>
           <Box key="head" flexDirection="column">
             <Svg
-              source={headerSvg(W, where, m)}
+              source={fit(headerSvg(W, where, m))}
               alt={[`${S.repo}: ${where.folder}`, where.path, where.branch, `${S.mainThread}: ${mainModel(m)}`, ...mainSummary(m)].filter(Boolean).join(', ')}
             />
-            <Svg source={usageSvg(W, m, t, list)} alt={usageAlt(m, t, list)} />
+            <Svg source={fit(usageSvg(W, m, t, list))} alt={usageAlt(m, t, list)} />
           </Box>
           {isEmpty && note('empty', S.empty)}
           {runningRows.length > 0 && (

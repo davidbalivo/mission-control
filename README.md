@@ -16,6 +16,7 @@ A Claude Code mod that shows your session and its subagents in a live side panel
 - Finished, stopped and interrupted runs fold to one line. The ▸ arrow unfolds them.
 - The ■ button stops a running subagent once its current request or tool call ends. The agent that started it reads that it was stopped. The button exists only in the desktop app.
 - The terminal shows the same data as text.
+- In the desktop app a wider panel draws everything a little larger, up to 35 % past about 800 px, so the text does not look small on a large screen.
 
 ## Resumed conversations
 

@@ -237,6 +237,30 @@ const rowSource = async ($: Engine, title: string): Promise<string> => {
   return String(rows.find(r => String(r.props.alt).startsWith(`${title}:`))?.props.source ?? '')
 }
 
+// How much larger than its own layout each drawing is boxed, in a pane `cols` columns wide.
+const scalesAt = async ($: Engine, cols: number): Promise<number[]> => {
+  const ui = await $.ui.mount({ plugin: 'mission-control', surface: 'desktop', component: 'Pane', requestId: 'mission-control', props: { ...PANE, bodyColumns: cols } })
+  const rows = await ui.findAll({ type: 'Svg' })
+  await ui.unmount()
+  return rows.map(r => {
+    const m = /width="([\d.]+)" height="[\d.]+" viewBox="0 0 ([\d.]+)/.exec(String(r.props.source))
+    return m ? Math.round((Number(m[1]) / Number(m[2])) * 100) / 100 : 0
+  })
+}
+
+test('a wider pane draws everything a little larger, a narrow one as laid out', async ($, on) => {
+  world(on, { stored: { 'session:s1': snapshot() } })
+  await start($)
+
+  const narrow = await scalesAt($, 40)
+  const wide = await scalesAt($, 120)
+  expect(narrow.length).toBeGreaterThan(2)
+  expect(narrow.every(s => s === 1)).toBe(true)
+  // Header, usage table, list note and the run's row: all at the same scale, capped.
+  expect(wide).toHaveLength(narrow.length)
+  expect(wide.every(s => s > 1.3 && s <= 1.36)).toBe(true)
+})
+
 // The usage table's alt text, and the subagents' part of it.
 const usageOf = async ($: Engine): Promise<string | undefined> => (await alts($)).find(a => a.startsWith('Usage:'))
 const totalOf = async ($: Engine): Promise<string | undefined> => (await usageOf($))?.split('; ').find(p => p.startsWith('Subagents '))
