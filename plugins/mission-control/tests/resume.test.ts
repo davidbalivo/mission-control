@@ -385,6 +385,143 @@ for (const [name, over] of [
   })
 }
 
+// The main thread's turns, as the engine marks them.
+const mainTurns = (on: On): void => {
+  on('turn.start', (_, e) => ({ turnId: e.turnId }) as never)
+}
+const startTurn = async ($: Engine, turnId: string): Promise<void> => {
+  await $.turn.start({ turnId, text: 'go' } as never)
+}
+const endTurn = async ($: Engine, turnId: string, durationMs: number): Promise<void> => {
+  await $.turn.complete({ turnId, reason: 'answer', answer: 'ok', durationMs, isAborted: false })
+}
+
+test('the main thread counts its turns, not the waits between them', async ($, on) => {
+  const { clock } = world(on)
+  mainTurns(on)
+  await start($)
+  await startTurn($, 'm1')
+  await clock.advance(60_000)
+  await endTurn($, 'm1', 60_000)
+  await clock.advance(3_600_000)
+  await startTurn($, 'm2')
+  await clock.advance(30_000)
+  await endTurn($, 'm2', 30_000)
+
+  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 1:30')
+})
+
+test('a main-thread turn in progress counts as it goes', async ($, on) => {
+  const { clock } = world(on)
+  mainTurns(on)
+  await start($)
+  await startTurn($, 'm1')
+  await clock.advance(45_000)
+
+  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:45')
+})
+
+test('the total time counts the main thread and the subagents once where they overlap', async ($, on) => {
+  const { clock } = world(on)
+  mainTurns(on)
+  await start($)
+  await startTurn($, 'm1')
+  await clock.advance(60_000)
+  await spawnA1($)
+  await clock.advance(60_000)
+  await endTurn($, 'm1', 120_000)
+  await clock.advance(60_000)
+  await completeA1($, 't1')
+
+  // Main 0:00-2:00, the subagent 1:00-3:00: three minutes of work, not four.
+  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 2:00; Subagents $0.00, 0 tokens, 2:00; Total $0.00, 0 tokens, 3:00')
+})
+
+test('a turn whose start went unheard takes its length, never the turn before it', async ($, on) => {
+  const { clock } = world(on)
+  mainTurns(on)
+  await start($)
+  await startTurn($, 'm1')
+  await clock.advance(60_000)
+  await endTurn($, 'm1', 60_000)
+  await clock.advance(10_000)
+  // Says it lasted an hour: only the 10 s since the last turn ended count.
+  await endTurn($, 'm2', 3_600_000)
+
+  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 1:10')
+})
+
+test('a turn left open by a start with no end is dropped, never stretched over the wait', async ($, on) => {
+  const { clock } = world(on)
+  mainTurns(on)
+  await start($)
+  await startTurn($, 'm1')
+  await clock.advance(2 * 3_600_000)
+  await startTurn($, 'm2')
+  await clock.advance(30_000)
+  await endTurn($, 'm2', 30_000)
+
+  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:30')
+})
+
+test('a start heard after its own end opens nothing', async ($, on) => {
+  const { clock } = world(on)
+  mainTurns(on)
+  await start($)
+  await clock.advance(10_000)
+  await endTurn($, 'm1', 10_000)
+  await startTurn($, 'm1')
+  await clock.advance(3_600_000)
+
+  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:10')
+})
+
+for (const tool of ['AskUserQuestion', 'Agent'] as const) {
+  test(`a main-thread ${tool} call pauses the turn while it waits`, async ($, on) => {
+    const { clock } = world(on)
+    mainTurns(on)
+    // The call answers 9 s later: the person, or the subagent, took that long.
+    // (A test's own hook may wait at most its 10-s budget on the clock.)
+    on('tool.call', async () => {
+      await clock.sleep(9_000)
+      return { result: 'ok' }
+    })
+    await start($)
+    await startTurn($, 'm1')
+    await clock.advance(10_000)
+    const call = $.tool.call({ tool } as never)
+    await clock.settle()
+    await clock.advance(9_000)
+    await call
+    await clock.advance(20_000)
+    await endTurn($, 'm1', 39_000)
+
+    // 10 s before the call and 20 s after it, not the 9 s it waited.
+    expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:30')
+  })
+}
+
+test('a turn left open when the process ends is saved up to the save', async ($, on) => {
+  const { clock, store } = world(on)
+  mainTurns(on)
+  answerSteps(on)
+  await start($)
+  await startTurn($, 'm1')
+  await mainStep($)
+  await clock.advance(30_000)
+  await end($)
+
+  expect(store.get('session:s1')).toEqual(expect.objectContaining({ main: expect.objectContaining({ spans: [[NOW, NOW + 30_000]] }) }))
+})
+
+test('a snapshot whose main-thread turns overlap is ignored whole', async ($, on) => {
+  const main = { model: 'claude-opus-5-5', tokens: 2_000_000, inputTokens: 1_900_000, outputTokens: 100_000, costUsd: 12.5, spans: [[NOW - 90_000, NOW - 40_000], [NOW - 50_000, NOW - 30_000]] }
+  world(on, { stored: { 'session:s1': snapshot({ main }) } })
+  await start($)
+
+  expect((await alts($)).some(a => a.includes('$12.5'))).toBe(false)
+})
+
 test('a snapshot keeps the spans of a resumed run', async ($, on) => {
   const HOUR = 3_600_000
   const resumed = run({ startedAt: NOW - 3 * HOUR, spans: [[NOW - 3 * HOUR, NOW - 3 * HOUR + 60_000]], resumedAt: NOW - 60_000, endedAt: NOW - 30_000 })
@@ -1033,6 +1170,63 @@ test('a rebuilt run is cut into spans at gaps longer than 15 minutes', async ($,
   expect(await rowSource($, 'Map the code')).toContain('>21:00<')
 })
 
+test('a rebuilt main thread counts its turns, not the waits between them', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const T0 = 3 * 3_600_000
+  transcripts(
+    on,
+    files({
+      // A turn of 1 minute, hours of waiting, then a turn of 30 s.
+      [MAIN]: lines(prompt({ ms: T0 }), answer({ request: 'r1', ms: T0 - 60_000 }), prompt({ ms: 300_000 }), answer({ request: 'r2', ms: 270_000 })),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 1:30')
+})
+
+// An answer that calls `tool`, as the main file keeps it.
+const callRow = (request: string, ms: number, tool: string): string =>
+  JSON.stringify({
+    parentUuid: null,
+    isSidechain: false,
+    requestId: request,
+    type: 'assistant',
+    timestamp: ago(ms),
+    sessionId: SESSION,
+    message: { model: 'claude-opus-5-5', id: `msg_${request}`, role: 'assistant', content: [{ type: 'tool_use', id: `toolu_${request}`, name: tool, input: {} }], usage: MILLION },
+  })
+
+test('a rebuilt turn that goes on hours later with no row of its own leaves the wait out', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const H = 3_600_000
+  transcripts(
+    on,
+    files({
+      // A turn of 20 s, then an answer 12 h after the last result, with no prompt before it.
+      [MAIN]: lines(prompt({ ms: 13 * H }), callRow('r1', 13 * H - 10_000, 'Bash'), toolResult('toolu_r1', 13 * H - 20_000), answer({ request: 'r2', ms: H })),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 0:20')
+})
+
+test('a rebuilt turn leaves out the wait for the person to answer a question', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const H = 3_600_000
+  transcripts(
+    on,
+    files({
+      // 10 s up to the question, an hour for the answer, then 20 s more.
+      [MAIN]: lines(prompt({ ms: 2 * H }), callRow('r1', 2 * H - 10_000, 'AskUserQuestion'), toolResult('toolu_r1', H), answer({ request: 'r2', ms: H - 20_000 })),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 0:30')
+})
+
 test('a second start in the process reads nothing again', async ($, on) => {
   const { clock } = world(on, { cost: 3.25 })
   const { reads } = transcripts(on, files())
@@ -1044,10 +1238,22 @@ test('a second start in the process reads nothing again', async ($, on) => {
   expect(reads()).toHaveLength(first)
 })
 
-test('a snapshot without the estimate mark reads no transcript', async ($, on) => {
-  const { clock } = world(on, { stored: { 'session:s1': snapshot() } })
+test('a snapshot with its turns and no estimate mark reads no transcript', async ($, on) => {
+  const main = { model: 'claude-opus-5-5', tokens: 2_000_000, inputTokens: 1_900_000, outputTokens: 100_000, costUsd: 12.5, spans: [[NOW - 90_000, NOW - 60_000]] }
+  const { clock } = world(on, { stored: { 'session:s1': snapshot({ main }) } })
   const { reads } = transcripts(on, files())
   await rebuiltStart($, clock)
 
   expect(reads()).toEqual([])
+  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:30')
+})
+
+test('a snapshot saved before the turns were kept takes them from the transcript, figures unchanged', async ($, on) => {
+  const { clock } = world(on, { stored: { 'session:s1': snapshot() } })
+  // files() writes one turn: its prompt 120 s ago, its last answer 99 s ago.
+  transcripts(on, files())
+  await rebuiltStart($, clock)
+
+  // The snapshot's $12.5 and 2.0M tokens stay; the turn's 21 s come from the file.
+  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:21')
 })

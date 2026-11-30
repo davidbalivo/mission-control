@@ -85,6 +85,19 @@ export type Main = {
   outputTokens: number
   /** Estimated from `PRICES`, as for the subagents. */
   costUsd: number
+  /**
+   * The main thread's turns, `[start, end]`, oldest first: each from its start
+   * to its end, the waits between turns left out. Absent while no turn was seen
+   * or rebuilt (a session saved before this field existed).
+   */
+  spans?: [number, number][]
+  /** The main thread's turn in progress; absent between turns. Not saved. */
+  turnId?: string
+  /**
+   * Start of the open span of that turn; absent between turns and while the
+   * turn waits on the person or on a subagent (a pause). Not saved.
+   */
+  turnAt?: number
   /** Empty off a subscription or before the first reading. */
   limits: Limit[]
   /** The session these figures belong to; absent until the panel checked it. */

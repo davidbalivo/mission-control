@@ -414,13 +414,9 @@ const resumedRun = (a: AgentRun, at: number): AgentRun => {
 
 const elapsed = (a: AgentRun, at: number): number => spansOf(a, at).reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0)
 
-// Time with at least one run working: the union of every run's spans, so runs
-// in parallel count once and the gaps between them not at all.
-const busy = (list: AgentRun[], at: number): number => {
-  const spans = list
-    .flatMap(a => spansOf(a, at))
-    .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e))
-    .sort((x, y) => x[0] - y[0])
+// The length of the union of `all`: spans that overlap count once, gaps not at all.
+const unionOf = (all: readonly (readonly [number, number])[]): number => {
+  const spans = all.filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e)).sort((x, y) => x[0] - y[0])
   let sum = 0
   let curS = -Infinity
   let curE = -Infinity
@@ -434,6 +430,82 @@ const busy = (list: AgentRun[], at: number): number => {
   if (curE > curS) sum += curE - curS
   return sum
 }
+
+// Time with at least one run working: runs in parallel count once.
+const busy = (list: AgentRun[], at: number): number => unionOf(list.flatMap(a => spansOf(a, at)))
+
+// The main thread keeps at most this many turns; past it the two with the
+// shortest wait between them merge, that wait counted as work.
+const MAX_MAIN_SPANS = 500
+
+// The main thread's turns: the ended ones, then the one in progress up to `at`.
+const mainSpans = (m: Main, at: number): (readonly [number, number])[] =>
+  m.turnAt === undefined ? (m.spans ?? []) : [...(m.spans ?? []), [m.turnAt, Math.max(at, m.turnAt)]]
+
+/** Whether the panel measured the main thread's time: false for a session saved before it did. */
+const hasMainTime = (m: Main): boolean => m.spans !== undefined || m.turnAt !== undefined
+
+const mainTime = (m: Main, at: number): number => mainSpans(m, at).reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0)
+
+// The session's working time: the main thread's turns and every run's spans,
+// whatever overlaps counted once.
+const sessionTime = (m: Main, list: readonly AgentRun[], at: number): number =>
+  unionOf([...mainSpans(m, at), ...list.flatMap(a => spansOf(a, at))])
+
+// The span [start, at] joins the main thread's turns, never inside the one before it.
+const addTurnSpan = (m: Main, start: number, at: number): [number, number][] => {
+  const spans = m.spans ?? []
+  const from = Math.max(spans[spans.length - 1]?.[1] ?? -Infinity, start)
+  return capSpans([...spans, [from, Math.max(at, from)]], MAX_MAIN_SPANS)
+}
+
+// The main thread's turn `turnId` ends at `at`, `durationMs` long. Its open
+// span ends here; a paused turn has none left. A turn whose start went unheard
+// takes `durationMs` back from its end.
+const closeTurn = (m: Main, turnId: string, at: number, durationMs: number): Main => {
+  if (m.turnId === turnId) {
+    const spans = m.turnAt === undefined ? m.spans : addTurnSpan(m, m.turnAt, at)
+    return { ...m, spans, turnId: undefined, turnAt: undefined }
+  }
+  return { ...m, spans: addTurnSpan(m, at - Math.max(0, durationMs || 0), at) }
+}
+
+// The main thread's turn opens a span; one still open from another turn,
+// whose end never came, is dropped, never stretched over the wait.
+const openTurn = (m: Main, turnId: string, at: number): Main => (m.turnId === turnId ? m : { ...m, turnId, turnAt: at })
+
+// While the main thread's turn waits on the person (a question, a plan to
+// approve) or on a subagent it started in the foreground, its span closes and
+// reopens when the call returns. The subagent's own time counts in its row
+// and in the total.
+const WAIT_TOOLS = ['AskUserQuestion', 'ExitPlanMode', 'Agent', 'Task'] as const
+const pauseTurn = (m: Main, at: number): Main =>
+  m.turnId === undefined || m.turnAt === undefined ? m : { ...m, spans: addTurnSpan(m, m.turnAt, at), turnAt: undefined }
+const resumeTurn = (m: Main, turnId: string, at: number): Main =>
+  m.turnId === turnId && m.turnAt === undefined ? { ...m, turnAt: Math.max(at, m.spans?.[m.spans.length - 1]?.[1] ?? at) } : m
+
+// Main-thread turns already ended: a start heard after its end opens nothing.
+const endedTurns = new Set<string>()
+const ENDED_TURNS_MAX = 64
+
+// Spans in order with no overlap: one that starts before the last ends joins it.
+const orderedSpans = (all: readonly (readonly [number, number])[]): [number, number][] => {
+  const out: [number, number][] = []
+  for (const [s, e] of [...all].sort((x, y) => x[0] - y[0])) {
+    const last = out[out.length - 1]
+    if (last && s <= last[1]) last[1] = Math.max(last[1], e)
+    else out.push([s, Math.max(s, e)])
+  }
+  return out
+}
+
+// The part of each span from `cutAt` on: what the live hooks saw after a rebuild's cut.
+const afterCut = (spans: readonly [number, number][] | undefined, cutAt: number): [number, number][] | undefined =>
+  spans?.flatMap(([s, e]): [number, number][] => (e > cutAt ? [[Math.max(s, cutAt), e]] : []))
+
+// Two lists of the main thread's turns as one; absent when both are.
+const joinSpans = (a?: readonly [number, number][], b?: readonly [number, number][]): [number, number][] | undefined =>
+  a === undefined && b === undefined ? undefined : capSpans(orderedSpans([...(a ?? []), ...(b ?? [])]), MAX_MAIN_SPANS)
 
 const totals = (list: AgentRun[], at: number) => {
   const cost = list.reduce((s, a) => s + a.costUsd, 0)
@@ -864,7 +936,7 @@ const sessionTotal = (m: Main, t: ReturnType<typeof totals>): { cost: string; to
   tokens: m.tokens + t.tokens,
 })
 
-const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readonly AgentRun[]): string => {
+const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readonly AgentRun[], at: number): string => {
   const [c1, c2, c3] = rowEdges(W)
   const H = usageHeight(W, list)
   const bottom = cardBottom(W, list)
@@ -896,7 +968,8 @@ const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readon
   const mainRow =
     svgText(x0, yMain, SIZE, 's', xml(S.mainThread)) +
     svgText(c1, yMain, SIZE, 'ml', xml(fmtTokens(m.tokens)), END) +
-    (isAlone ? svgText(c2, yMain, SIZE_TOTAL, 'mvC', xml(mainCost(m)), END + BOLD) : svgText(c2, yMain, SIZE, 'ml', xml(mainCost(m)), END))
+    (isAlone ? svgText(c2, yMain, SIZE_TOTAL, 'mvC', xml(mainCost(m)), END + BOLD) : svgText(c2, yMain, SIZE, 'ml', xml(mainCost(m)), END)) +
+    (hasMainTime(m) ? svgText(c3, yMain, SIZE, 'ml', xml(fmtTime(mainTime(m, at))), END) : '')
   const subRow = isAlone
     ? ''
     : `<g transform="translate(${x0},0)">${subName}</g>` +
@@ -908,7 +981,8 @@ const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readon
     ? `<rect class="k" x="${x0}" y="${yRule}" width="${c3 - x0}" height="1"/>` +
       svgText(x0, yTotal, SIZE, 's', xml(S.total), BOLD) +
       svgText(c1, yTotal, SIZE, 's', xml(fmtTokens(sum.tokens)), END + BOLD) +
-      svgText(c2, yTotal, SIZE_TOTAL, 'mvC', xml(sum.cost), END + BOLD)
+      svgText(c2, yTotal, SIZE_TOTAL, 'mvC', xml(sum.cost), END + BOLD) +
+      (hasMainTime(m) ? svgText(c3, yTotal, SIZE, 's', xml(fmtTime(sessionTime(m, list, at))), END + BOLD) : '')
     : ''
   return svg(
     W,
@@ -921,14 +995,15 @@ ${mainRow}${subRow}${totalRow}`,
 }
 
 // The usage table in words: for a screen reader.
-const usageAlt = (m: Main, t: ReturnType<typeof totals>, list: readonly AgentRun[]): string => {
+const usageAlt = (m: Main, t: ReturnType<typeof totals>, list: readonly AgentRun[], at: number): string => {
   const sum = sessionTotal(m, t)
+  const time = (ms: number): string => (hasMainTime(m) ? `, ${fmtTime(ms)}` : '')
   return [
-    `${S.usage}: ${S.mainThread} ${mainCost(m)}, ${fmtTokens(m.tokens)} ${S.tokensWord}`,
+    `${S.usage}: ${S.mainThread} ${mainCost(m)}, ${fmtTokens(m.tokens)} ${S.tokensWord}${time(mainTime(m, at))}`,
     ...(hasSubagents(list)
       ? [
           `${S.subagents} ${fmtCost(t.cost)}, ${fmtTokens(t.tokens)} ${S.tokensWord}, ${fmtTime(t.time)}`,
-          `${S.total} ${sum.cost}, ${fmtTokens(sum.tokens)} ${S.tokensWord}`,
+          `${S.total} ${sum.cost}, ${fmtTokens(sum.tokens)} ${S.tokensWord}${time(sessionTime(m, list, at))}`,
         ]
       : []),
   ].join('; ')
@@ -1299,7 +1374,7 @@ const SNAP_DEFAULT_DAYS = 30
 const SNAP_END_MIN_MS = 300
 const MAX_RUNS = 200
 
-type SavedMain = Pick<Main, 'model' | 'effort' | 'tokens' | 'inputTokens' | 'outputTokens' | 'costUsd' | 'isCostRestored'>
+type SavedMain = Pick<Main, 'model' | 'effort' | 'tokens' | 'inputTokens' | 'outputTokens' | 'costUsd' | 'isCostRestored' | 'spans'>
 type Snapshot = { v: typeof SNAP_VERSION; savedAt: number; agents: AgentRun[]; main: SavedMain; expanded: string[] }
 
 // Something a snapshot holds may have changed since the last write. True at
@@ -1314,6 +1389,9 @@ let checked: { id: string; done: Promise<void> } | undefined
 // could not is never written over; a new copy reads again before writing.
 const readable = new Map<string, boolean>()
 let ticks = 0
+// Ticks between writes kept for the clock alone, while something works.
+const CLOCK_WRITE_TICKS = 30
+let clockTicks = 0
 
 const markDirty = (): void => {
   isDirty = true
@@ -1327,9 +1405,9 @@ const statusOf = (v: unknown): AgentStatus | undefined => STATUSES.find(s => s =
 
 // A run's earlier spans as a snapshot kept them: absent stays absent, anything
 // off is null, so the run and its snapshot are refused whole.
-const savedSpans = (v: unknown): [number, number][] | undefined | null => {
+const savedSpans = (v: unknown, max = MAX_SPANS): [number, number][] | undefined | null => {
   if (v === undefined) return undefined
-  if (!Array.isArray(v) || v.length > MAX_SPANS) return null
+  if (!Array.isArray(v) || v.length > max) return null
   const spans: [number, number][] = []
   for (const pair of v) {
     const s = Array.isArray(pair) && pair.length === 2 ? countOf(pair[0]) : undefined
@@ -1417,7 +1495,8 @@ const snapshotOf = (v: unknown): Snapshot | undefined => {
   const inputTokens = countOf(m.inputTokens)
   const outputTokens = countOf(m.outputTokens)
   const costUsd = countOf(m.costUsd)
-  if (savedAt === undefined || tokens === undefined || inputTokens === undefined || outputTokens === undefined || costUsd === undefined) return undefined
+  const mainSpans = savedSpans(m.spans, MAX_MAIN_SPANS)
+  if (savedAt === undefined || tokens === undefined || inputTokens === undefined || outputTokens === undefined || costUsd === undefined || mainSpans === null) return undefined
   const runs = v.agents.map(savedRun)
   const agents = runs.filter((a): a is AgentRun => a !== undefined)
   if (agents.length !== runs.length) return undefined
@@ -1426,7 +1505,16 @@ const snapshotOf = (v: unknown): Snapshot | undefined => {
     v: SNAP_VERSION,
     savedAt,
     agents,
-    main: { model: textOf(m.model), effort: textOf(m.effort), tokens, inputTokens, outputTokens, costUsd, isCostRestored: m.isCostRestored === true ? true : undefined },
+    main: {
+      model: textOf(m.model),
+      effort: textOf(m.effort),
+      tokens,
+      inputTokens,
+      outputTokens,
+      costUsd,
+      isCostRestored: m.isCostRestored === true ? true : undefined,
+      spans: mainSpans,
+    },
     expanded,
   }
 }
@@ -1472,9 +1560,11 @@ async function restoreSession($: EngineInterface, id: string): Promise<void> {
   let isRestored = false
   // What the figures took from outside the transcript files; absent: no rebuild.
   let base: Figures | undefined
-  await update($, main, prev => {
+  await update($, main, was => {
     base = undefined
-    if (prev.sessionId === id) return prev
+    if (was.sessionId === id) return was
+    // Time measured under another session never carries over.
+    const prev = was.sessionId === undefined ? was : { ...was, spans: undefined, turnId: undefined, turnAt: undefined }
     if (snap) {
       isRestored = true
       if (snap.main.isCostRestored) base = snap.main
@@ -1489,6 +1579,7 @@ async function restoreSession($: EngineInterface, id: string): Promise<void> {
         outputTokens: prev.outputTokens + snap.main.outputTokens,
         costUsd: prev.costUsd + snap.main.costUsd,
         isCostRestored: snap.main.isCostRestored,
+        spans: joinSpans(snap.main.spans, prev.spans),
       }
     }
     const isEstimate = engineCost > 0 && prev.tokens === 0 && prev.costUsd === 0
@@ -1497,6 +1588,8 @@ async function restoreSession($: EngineInterface, id: string): Promise<void> {
     return { ...prev, sessionId: id }
   })
   if (base) void rebuildSession($, id, base, cutAt).catch(() => undefined)
+  // A snapshot from before the main thread's time was kept: its turns come from the transcript.
+  else if (snap && snap.main.spans === undefined) void rebuildTurns($, id, cutAt).catch(() => undefined)
   if (!isRestored || !snap) return
   const { agents: runs, savedAt, expanded } = snap
   await update($, agents, list => {
@@ -1522,11 +1615,14 @@ async function persist($: EngineInterface, id?: string): Promise<void> {
   if (!readable.has(owner)) await readSnapshot($, owner)
   if (readable.get(owner) !== true) return
   if (list.length === 0 && m.tokens === 0 && !m.isCostRestored) return
+  const savedAt = await $.clock.now()
+  // A turn in progress is kept up to now: a process that ends mid-turn ends it here.
+  const turns = m.turnAt === undefined ? m.spans : capSpans(orderedSpans(mainSpans(m, savedAt)), MAX_MAIN_SPANS)
   const snap: Snapshot = {
     v: SNAP_VERSION,
-    savedAt: await $.clock.now(),
+    savedAt,
     agents: list,
-    main: { model: m.model, effort: m.effort, tokens: m.tokens, inputTokens: m.inputTokens, outputTokens: m.outputTokens, costUsd: m.costUsd, isCostRestored: m.isCostRestored },
+    main: { model: m.model, effort: m.effort, tokens: m.tokens, inputTokens: m.inputTokens, outputTokens: m.outputTokens, costUsd: m.costUsd, isCostRestored: m.isCostRestored, spans: turns },
     expanded: p.expanded ?? [],
   }
   try {
@@ -1587,6 +1683,8 @@ const SESSION_ID = /^[0-9a-f-]{36}$/
 // A tool result's id, outside any quoted text (that one has its quotes escaped).
 const ANSWERED = /"tool_use_id":"(toolu_[A-Za-z0-9_-]{1,64})"/g
 const NOTICE = /<task-id>([A-Za-z0-9_-]{1,64})<\/task-id>[\s\S]*?<status>([a-z_]{1,20})<\/status>/g
+// A row's first timestamp: in a tool result row, the row's own.
+const RESULT_TIME = /"timestamp":"([^"]{1,40})"/
 const NOTICE_ENDS = new Map<string, AgentStatus>([
   ['completed', 'done'],
   ['failed', 'failed'],
@@ -1600,7 +1698,13 @@ const NO_FIGURES: Figures = { tokens: 0, inputTokens: 0, outputTokens: 0, costUs
 /** One model request as a transcript kept it. */
 type Request = { readonly model: string; readonly usage: Usage; readonly effort?: string; readonly at: number }
 /** One file's requests by request id, and for a subagent its first row's time and session. */
-type Thread = { readonly requests: Map<string, Request>; firstAt?: number; originId?: string }
+/**
+ * One mark of the main thread's file for its turns: a row that opens a turn,
+ * an answer (with a tool call, or one that waits on the person or on a
+ * subagent), or a tool's result.
+ */
+type TurnMark = { readonly at: number; readonly kind: 'open' | 'answer' | 'result'; readonly isCall?: boolean; readonly isWait?: boolean }
+type Thread = { readonly requests: Map<string, Request>; readonly marks: TurnMark[]; firstAt?: number; originId?: string }
 /** How a run ended, as a task notification said it. */
 type Notice = { readonly agentId: string; readonly status: AgentStatus; readonly at: number }
 /** What every file read so far said of the runs. */
@@ -1615,7 +1719,10 @@ type Meta = {
   readonly isFinished: boolean
   readonly isStoppedByUser: boolean
 }
-type History = { readonly main: Figures & { readonly model?: string; readonly requests: number }; readonly runs: AgentRun[] }
+type History = {
+  readonly main: Figures & { readonly model?: string; readonly requests: number; readonly spans: [number, number][] }
+  readonly runs: AgentRun[]
+}
 
 // Sessions rebuilt in this module copy: each lands once.
 const rebuilt = new Set<string>()
@@ -1725,7 +1832,8 @@ async function readThread(
   until: number,
   seen: Seen,
 ): Promise<Thread | undefined> {
-  const thread: Thread = { requests: new Map() }
+  const thread: Thread = { requests: new Map(), marks: [] }
+  const isMain = file.agentId === undefined
   let isFirst = file.agentId !== undefined
   const isRead = await readLines($, file.path, file.size, until, (line, isLast) => {
     const isStart = isFirst
@@ -1733,16 +1841,37 @@ async function readThread(
     if (line.includes('"type":"user"')) for (const [, id] of line.matchAll(ANSWERED)) if (id) seen.answered.add(id)
     const isRequest = line.includes('"type":"assistant"')
     const isNotice = line.includes('<task-notification>')
-    if (!isStart && !isRequest && !isNotice) return true
+    // In the main file, a user row that is no tool result opens a turn: a
+    // prompt, a notification, a message from a subagent.
+    const isResult = isMain && line.includes('"type":"user"') && line.includes('"type":"tool_result"')
+    const isTurn = isMain && line.includes('"type":"user"') && !isResult
+    // A result row can hold a whole file: its time is its first timestamp, read
+    // without parsing the row (the row's own comes before its tool's output).
+    if (isResult) {
+      const at = timeOf(RESULT_TIME.exec(line)?.[1])
+      if (at !== undefined && at < cutAt && !line.includes('"isSidechain":true')) thread.marks.push({ at, kind: 'result' })
+    }
+    if (!isStart && !isRequest && !isNotice && !isTurn) return true
     const row = parsed(line)
     if (!row) return isLast
+    if (isTurn && row.type === 'user' && row.isSidechain !== true) {
+      const at = timeOf(row.timestamp)
+      if (at === undefined) return false
+      if (at < cutAt) thread.marks.push({ at, kind: 'open' })
+    }
+    if (isMain && isRequest && row.type === 'assistant' && row.isSidechain !== true && row.isApiErrorMessage !== true) {
+      const at = timeOf(row.timestamp)
+      const isCall = line.includes('"type":"tool_use"')
+      const isWait = isCall && WAIT_TOOLS.some(name => line.includes(`"name":"${name}"`))
+      if (at !== undefined && at < cutAt) thread.marks.push({ at, kind: 'answer', isCall, isWait })
+    }
     if (isStart) {
       thread.firstAt = timeOf(row.timestamp)
       thread.originId = textOf(row.sessionId)
       if (thread.firstAt === undefined || (row.agentId !== undefined && row.agentId !== file.agentId)) return false
     }
     if (isNotice) addNotices(row, seen, cutAt)
-    return isRequest ? addRequest(row, thread, cutAt, file.agentId === undefined) : true
+    return isRequest ? addRequest(row, thread, cutAt, isMain) : true
   })
   return isRead ? thread : undefined
 }
@@ -1816,6 +1945,55 @@ const workSpans = (startedAt: number, times: readonly number[]): [number, number
   }
   spans.push([start, end])
   return capSpans(spans, MAX_SPANS + 1)
+}
+
+// The main thread's turns from its file. A span opens at the row that opened
+// a turn and ends at its last answer or tool result, so the wait for the next
+// message is left out, and a turn with nothing after its opening row too. Within a turn it is cut:
+// - from an answer that waits on the person or on a subagent to its result;
+// - before an answer that comes more than IDLE_GAP_MS after a result, a row
+//   that opened a turn or an answer with no tool call: a turn that went on
+//   with no row of its own (a fork resumed hours later). A long tool call,
+//   from its answer to its result, is never cut.
+// A message that comes in mid-turn opens a span there, leaving out the tool
+// time before it.
+const turnSpans = (marks: readonly TurnMark[]): [number, number][] => {
+  const spans: [number, number][] = []
+  let start: number | undefined
+  let end: number | undefined
+  let prev: TurnMark | undefined
+  let isWaiting = false
+  const close = (): void => {
+    if (start !== undefined && end !== undefined) spans.push([start, end])
+    start = undefined
+    end = undefined
+  }
+  for (const mark of [...marks].sort((x, y) => x.at - y.at)) {
+    if (mark.kind === 'open') {
+      close()
+      start = mark.at
+      isWaiting = false
+    } else if (mark.kind === 'result') {
+      if (isWaiting) {
+        close()
+        start = mark.at
+        isWaiting = false
+      }
+      // A tool's work counts up to its result.
+      if (start !== undefined) end = Math.max(end ?? mark.at, mark.at)
+    } else {
+      const isIdle = prev !== undefined && mark.at - prev.at > IDLE_GAP_MS && prev.kind !== 'open' && !(prev.kind === 'answer' && prev.isCall)
+      if (start === undefined || isIdle) {
+        close()
+        start = mark.at
+      }
+      end = mark.at
+      isWaiting = mark.isWait === true
+    }
+    prev = mark
+  }
+  close()
+  return capSpans(orderedSpans(spans), MAX_MAIN_SPANS)
 }
 
 const runOf = (agentId: string, meta: Meta, thread: Thread, status: AgentStatus, startedAt: number): AgentRun => {
@@ -1898,7 +2076,8 @@ async function readHistory($: EngineInterface, id: string, cutAt: number): Promi
     round: 1 + ordered.slice(0, i).filter(b => a.description !== '' && norm(b.description) === norm(a.description)).length,
   }))
   const { last, ...sums } = figuresOf(mainThread)
-  return { main: { ...sums, model: last?.model, requests: mainThread.requests.size }, runs }
+  const spans = turnSpans(mainThread.marks)
+  return { main: { ...sums, model: last?.model, requests: mainThread.requests.size, spans }, runs }
 }
 
 // Rebuilds the session and puts it in place of what came from outside
@@ -1935,7 +2114,27 @@ async function rebuildSession($: EngineInterface, id: string, base: Figures, cut
           outputTokens: history.main.outputTokens + more(prev.outputTokens, base.outputTokens),
           costUsd: history.main.costUsd + more(prev.costUsd, base.costUsd),
           isCostRestored: undefined,
+          // The rebuilt turns, then the ones the live hooks saw after the cut.
+          spans: joinSpans(history.main.spans, afterCut(prev.spans, cutAt)),
         },
+  )
+  markDirty()
+}
+
+// The main thread's turns of a session saved before they were kept, read back
+// from its transcript files as a rebuild reads them, once per session in this
+// module copy. Only the turns change: the snapshot's figures stay as they were.
+// Nothing changes on any surprise, as for a rebuild.
+const turnsRebuilt = new Set<string>()
+async function rebuildTurns($: EngineInterface, id: string, cutAt: number): Promise<void> {
+  if (turnsRebuilt.has(id)) return
+  turnsRebuilt.add(id)
+  const history = await readHistory($, id, cutAt)
+  if (!history || history === NO_TRANSCRIPT) return
+  await update($, main, prev =>
+    prev.sessionId !== id || (prev.spans !== undefined && prev.spans.some(([s]) => s < cutAt))
+      ? prev
+      : { ...prev, spans: joinSpans(history.main.spans, afterCut(prev.spans, cutAt)) ?? [] },
   )
   markDirty()
 }
@@ -2012,7 +2211,8 @@ export const register: Register = on => {
       description: 'Show or hide Mission Control: the session and its subagents, with model, context, cost and time',
     })
 
-    // Ticks the running agents' clocks; quiet when nothing runs. Every few
+    // Ticks the running agents' clocks and the main thread's turn in progress;
+    // quiet when nothing works. Every few
     // ticks it writes the snapshot if something changed, and it checks a
     // session that started with no `session.start` (after a `/clear`).
     $.clock.every(1000, () => {
@@ -2021,7 +2221,10 @@ export const register: Register = on => {
         ticks = (ticks + 1) % SNAP_EVERY_TICKS
         if (ticks === 0) await persist($).catch(() => undefined)
         const list = await read($, agents)
-        if (!list.some(a => a.status === 'running')) return
+        if (!list.some(a => a.status === 'running') && (await read($, main)).turnAt === undefined) return
+        // Time moves while something works: a write now and then keeps the open spans saved.
+        clockTicks = (clockTicks + 1) % CLOCK_WRITE_TICKS
+        if (clockTicks === 0) markDirty()
         const at = await $.clock.now()
         await update($, now, () => at)
       })()
@@ -2101,6 +2304,38 @@ export const register: Register = on => {
     await update($, now, () => at)
     return started
   })
+
+  // A main-thread turn starts: its time runs until its `turn.complete`. The
+  // waits between turns, for the person or for a notification, are left out.
+  on('turn.start', async ($, e, next) => {
+    const started = await next(e)
+    if (e.agentId !== undefined) return started
+    const at = await $.clock.now()
+    await ensureSession($).catch(() => undefined)
+    if (endedTurns.has(e.turnId)) return started
+    await update($, main, prev => openTurn(prev, e.turnId, at))
+    markDirty()
+    await update($, now, prev => Math.max(prev, at))
+    return started
+  })
+
+  // A main-thread call that waits on the person or on a subagent pauses the turn.
+  for (const tool of WAIT_TOOLS) {
+    on('tool.call', { tool }, async ($, e, next) => {
+      const turnId = e.agentId === undefined ? (await read($, main)).turnId : undefined
+      if (turnId === undefined) return next(e)
+      const pausedAt = await $.clock.now()
+      await update($, main, prev => pauseTurn(prev, pausedAt))
+      markDirty()
+      try {
+        return await next(e)
+      } finally {
+        const at = await $.clock.now()
+        await update($, main, prev => resumeTurn(prev, turnId, at))
+        markDirty()
+      }
+    })
+  }
 
   // Each model request: a subagent's live context, tokens and cost, or the
   // main thread's model, tokens and cost.
@@ -2183,7 +2418,15 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const agentId = e.agentId
-    if (!agentId) await refreshEnv($).catch(() => undefined)
+    if (!agentId) {
+      const at = await $.clock.now()
+      endedTurns.add(e.turnId)
+      if (endedTurns.size > ENDED_TURNS_MAX) endedTurns.delete(endedTurns.values().next().value ?? '')
+      await update($, main, prev => closeTurn(prev, e.turnId, at, e.durationMs))
+      markDirty()
+      await update($, now, prev => Math.max(prev, at))
+      await refreshEnv($).catch(() => undefined)
+    }
     // The transcript a rebuild did not find at the start exists by now.
     const retry = waiting
     if (!agentId && retry) {
@@ -2240,7 +2483,7 @@ export const register: Register = on => {
     const p: Panel = await read($, panel)
     const where: Env = await read($, env)
     const m: Main = await read($, main)
-    const at = Math.max(await read($, now), ...list.map(spanStart), 0)
+    const at = Math.max(await read($, now), ...list.map(spanStart), m.turnAt ?? 0, 0)
 
     // Families, newest first; a family stays together under Running
     // while any of its runs works, then moves to Finished as a whole.
@@ -2342,7 +2585,7 @@ export const register: Register = on => {
               source={fit(headerSvg(W, where, m))}
               alt={[`${S.repo}: ${where.folder}`, where.path, where.branch, `${S.mainThread}: ${mainModel(m)}`, ...mainSummary(m)].filter(Boolean).join(', ')}
             />
-            <Svg source={fit(usageSvg(W, m, t, list))} alt={usageAlt(m, t, list)} />
+            <Svg source={fit(usageSvg(W, m, t, list, at))} alt={usageAlt(m, t, list, at)} />
           </Box>
           {isEmpty && note('empty', S.empty)}
           {runningRows.length > 0 && (
@@ -2409,7 +2652,10 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column">
-        <Text dimColor>{S.mainThread}</Text>
+        <Text dimColor>
+          {S.mainThread}
+          {hasMainTime(m) ? ` · ${fmtTime(mainTime(m, at))}` : ''}
+        </Text>
         <Text wrap="truncate-end">{mainModel(m)}</Text>
         <Text dimColor wrap="truncate-end">
           {mainSummary(m).join(' · ')}
@@ -2424,6 +2670,7 @@ export const register: Register = on => {
         {hasSubagents(list) && (
           <Text bold wrap="truncate-end">
             {S.total} · {sessionTotal(m, t).cost} · {fmtTokens(sessionTotal(m, t).tokens)} {S.tokensWord}
+            {hasMainTime(m) ? ` · ${fmtTime(sessionTime(m, list, at))}` : ''}
           </Text>
         )}
         {p.isCompact ? (

@@ -7,7 +7,7 @@
       "name": "mission-control",
       "source": "./plugins/mission-control",
       "description": "Mod: a header with the workspace, the main thread (model, context, limits) and a usage table with the main thread, the subagents and the session total, and a live panel of every subagent, with cost, tokens, context and steps.",
-      "version": "0.9.6",
+      "version": "0.9.7",
       "category": "mod"
     }
   ]
