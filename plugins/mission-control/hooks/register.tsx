@@ -590,7 +590,8 @@ const familiesOf = (list: AgentRun[]): Family[] => {
 // grey text in three steps, one hue per state, every color with a dark variant.
 // Text passes 4.5:1 and marks 3:1 on #FFFFFF / #1F1F1E. `.cR` running, `.cF`
 // failed, `.cG` `.cW` `.cO` `.cF` the context by level (green, amber, orange,
-// red), `.cW` `.cF` also the limits past 75% and 90%, `.cG` also the session's cost, `.bf` an agent's body (`--b`), `.card` the header cards' soft fill.
+// red), `.cW` `.cF` also the limits past 75% and 90%, `.cG` also the session's cost, `.bf` an agent's body (`--b`), `.card` the header cards' soft fill
+// (in dark mode partly see-through, so it reads darker over the pane, as in usage-stats).
 // Greys by role: figures in `.t`, names and card titles in `.ml` (`.m`), the words
 // `ctx`, `in`, `out` and the agent type lighter still, `.mk`
 // (about 2.6:1, below 4.5:1 on purpose: they name columns the values explain).
@@ -609,7 +610,7 @@ const PANE_CSS = `<style>
 .t{fill:#1F1F1E}.s{fill:#55544F}.m{fill:#73726D}.k{fill:#E6E5E1}.ln{stroke:#ECEBE7}.tile{fill:#F4F3F0}.card{fill:#F5F4F1}.tr{stroke:#D3D2CD;stroke-width:1.2;fill:none;stroke-linecap:round}
 .ml{fill:#73726D}.mk{fill:#A3A29C}
 .cR{fill:#B5532F}.cF{fill:#C42B2B}.cW{fill:#9A5B00}.cG{fill:#2A7650}.cO{fill:#B34E00}.sF{stroke:#C42B2B}.sM{stroke:#73726D}.bf{fill:var(--b)}${bodyCss(0)}
-@media (prefers-color-scheme: dark){.t{fill:#ECEBE8}.s{fill:#BDBCB6}.m{fill:#97968F}.k{fill:#3A3A37}.ln{stroke:#2E2E2C}.tile{fill:#262625}.card{fill:#2A2A28}.tr{stroke:#4A4A47}
+@media (prefers-color-scheme: dark){.t{fill:#ECEBE8}.s{fill:#BDBCB6}.m{fill:#97968F}.k{fill:#3A3A37}.ln{stroke:#2E2E2C}.tile{fill:#262625}.card{fill:#2A2A28;fill-opacity:.6}.tr{stroke:#4A4A47}
 .ml{fill:#97968F}.mk{fill:#6C6B66}
 .cR{fill:#E08A6B}.cF{fill:#F2726B}.cW{fill:#E8A33D}.cG{fill:#5DBE8A}.cO{fill:#F08A4B}.sF{stroke:#F2726B}.sM{stroke:#97968F}${bodyCss(1)}}
 </style>`
