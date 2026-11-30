@@ -39,6 +39,17 @@ Bumps:
 - Known limit: the same session open in two processes. Both restore one snapshot and the last write wins.
 - Tests: `tests/resume.test.ts`. The in-process session switch fakes `$.state` (`heldState`) to reset it as the engine does.
 
+## Time
+
+- Run: sum of its spans of work. `spans` = earlier spans, `[resumedAt ?? startedAt, endedAt ?? now]` = the last one.
+- Live: a run not `running` that sends a request (`turn.step`, before the request) closes its last span and opens one there (`resumedAt`). A `turn.complete` for a run not `running` (no step seen) opens it at `durationMs` before the end. Any wait between turns is cut, however short.
+- Rebuild: spans cut only where two answers are more than `IDLE_GAP_MS` (15 min) apart, so shorter waits count. A later span starts at its first answer. A foreground tool call that long is cut out too. No cut between the first row and the first answer. Row markers (`origin.kind`, `stop_reason`) were checked and are not reliable enough: messages reach a run mid-turn and many answers carry no `stop_reason`.
+- At most `MAX_SPANS` earlier spans, plus the last: past it the two with the shortest gap merge, gap included.
+- Subagent total: union of every run's spans, never the sum.
+- Snapshot: spans in order, no overlap, at most `MAX_SPANS`, and `resumedAt` after the last one ends. Anything off refuses the whole snapshot.
+- Known limit: a run resumed and saved before 0.9.3 keeps its gap inside one span. The rebuild skips runs already listed, so it does not fix it.
+- Tests: `tests/resume.test.ts`.
+
 ## Rebuild from transcripts
 
 - Why: a session with no snapshot (fork, session from before 0.8.0) or a snapshot still marked `isCostRestored` shows only the engine's `~` total. Its figures come back from Claude Code's own files.

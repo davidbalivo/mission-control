@@ -200,6 +200,153 @@ test('the subagents total time is the time some run was working', async ($, on) 
   expect(total).toMatch(/, 2:30$/)
 })
 
+// The drawing of the row titled `title`: its time is drawn, not said in its alt text.
+const rowSource = async ($: Engine, title: string): Promise<string> => {
+  const ui = await $.ui.mount({ plugin: 'mission-control', surface: 'desktop', component: 'Pane', requestId: 'mission-control', props: PANE })
+  const rows = await ui.findAll({ type: 'Svg' })
+  await ui.unmount()
+  return String(rows.find(r => String(r.props.alt).startsWith(`${title}:`))?.props.source ?? '')
+}
+
+const totalOf = async ($: Engine): Promise<string | undefined> => (await alts($)).find(a => a.startsWith('Subagents:'))
+
+const spawnA1 = async ($: Engine): Promise<void> => {
+  await $.agent.spawn({
+    tool_use_id: 'toolu_1',
+    prompt: 'Map the code',
+    description: 'Map the code',
+    subagentType: 'Explore',
+    provider: { plugin: 'engine', tier: 'core' },
+    parentModel: 'claude-opus-5-5',
+    background: false,
+    fork: false,
+  })
+}
+
+const completeA1 = async ($: Engine, turnId: string, durationMs = 1000): Promise<void> => {
+  await $.turn.complete({ turnId, agentId: 'a1', reason: 'answer', answer: 'Done', durationMs, isAborted: false })
+}
+
+const stepA1 = async ($: Engine, turnId: string): Promise<void> => {
+  const stream = $.turn.step({ turnId, index: 0, agentId: 'a1', model: 'claude-opus-5-5', messages: [], system: [], tools: [] } as never)
+  for await (const _ of stream as AsyncIterable<unknown>) void _
+}
+
+test('a run its parent resumes later leaves the gap out of its time', async ($, on) => {
+  const { clock, store } = world(on)
+  answerSteps(on)
+  await start($)
+  await spawnA1($)
+  await clock.advance(60_000)
+  await completeA1($, 't1')
+  await clock.advance(20 * 60_000)
+  await stepA1($, 't2')
+  await clock.advance(30_000)
+  await completeA1($, 't2')
+
+  // 1 minute, then 30 s after the resume. Not 21:30 from the spawn.
+  expect(await totalOf($)).toMatch(/, 1:30$/)
+  expect(await rowSource($, 'Map the code')).toContain('>1:30<')
+  await end($)
+  expect(store.get('session:s1')).toEqual(
+    expect.objectContaining({ agents: [expect.objectContaining({ spans: [[NOW, NOW + 60_000]], resumedAt: NOW + 21 * 60_000 })] }),
+  )
+})
+
+test('a resumed turn with no step seen opens its span from the turn length', async ($, on) => {
+  const { clock } = world(on)
+  await start($)
+  await spawnA1($)
+  await clock.advance(60_000)
+  await completeA1($, 't1')
+  await clock.advance(2 * 3_600_000)
+  await completeA1($, 't2', 30_000)
+
+  expect(await totalOf($)).toMatch(/, 1:30$/)
+  expect(await rowSource($, 'Map the code')).toContain('>1:30<')
+})
+
+test('a resumed request that brings no usage still opens the span', async ($, on) => {
+  const { clock } = world(on)
+  on('turn.step', async function* (_: unknown, e: { turnId: string; index: number }) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
+  } as never)
+  await start($)
+  await spawnA1($)
+  await clock.advance(60_000)
+  await completeA1($, 't1')
+  await clock.advance(2 * 3_600_000)
+  await stepA1($, 't2')
+  await clock.advance(30_000)
+  await completeA1($, 't2')
+
+  expect(await totalOf($)).toMatch(/, 1:30$/)
+})
+
+test('an interrupted run resumed in the new process counts from the resume', async ($, on) => {
+  const { clock } = world(on, { stored: { 'session:s1': snapshot({ agents: [run({ status: 'running', startedAt: NOW - 70_000, endedAt: undefined })] }) } })
+  answerSteps(on)
+  await start($)
+  await clock.advance(3_600_000)
+  await stepA1($, 't2')
+  await clock.advance(30_000)
+  await completeA1($, 't2')
+
+  // 1 minute up to the last save before the process ended, then 30 s.
+  expect(await totalOf($)).toMatch(/, 1:30$/)
+})
+
+test('past 50 spans the two with the shortest gap merge', async ($, on) => {
+  const { clock, store } = world(on)
+  answerSteps(on)
+  await start($)
+  await spawnA1($)
+  await clock.advance(10_000)
+  await completeA1($, 't0')
+  for (let i = 1; i <= 51; i++) {
+    await clock.advance(i === 25 ? 1000 : 20_000)
+    await stepA1($, `t${i}`)
+    await clock.advance(10_000)
+    await completeA1($, `t${i}`)
+  }
+
+  // 52 spans of 10 s: 50 earlier ones plus the last. The 1-s gap is the one counted.
+  expect(await totalOf($)).toMatch(/, 8:41$/)
+  await end($)
+  const saved = store.get('session:s1') as { agents: { spans: unknown[] }[] }
+  expect(saved.agents[0]?.spans).toHaveLength(50)
+})
+
+for (const [name, over] of [
+  ['spans out of order', { spans: [[NOW - 50_000, NOW - 40_000], [NOW - 90_000, NOW - 80_000]], resumedAt: NOW - 30_000 }],
+  ['a last span that opens before the earlier ones close', { spans: [[NOW - 90_000, NOW - 40_000]], resumedAt: NOW - 50_000 }],
+  ['spans with no last span start', { spans: [[NOW - 90_000, NOW - 80_000]] }],
+] as const) {
+  test(`a snapshot with ${name} is ignored whole`, async ($, on) => {
+    world(on, { stored: { 'session:s1': snapshot({ agents: [run(over)] }) } })
+    await start($)
+
+    expect((await alts($)).some(a => a.includes('Map the code'))).toBe(false)
+  })
+}
+
+test('a snapshot keeps the spans of a resumed run', async ($, on) => {
+  const HOUR = 3_600_000
+  const resumed = run({ startedAt: NOW - 3 * HOUR, spans: [[NOW - 3 * HOUR, NOW - 3 * HOUR + 60_000]], resumedAt: NOW - 60_000, endedAt: NOW - 30_000 })
+  world(on, { stored: { 'session:s1': snapshot({ agents: [resumed] }) } })
+  await start($)
+
+  expect(await totalOf($)).toMatch(/, 1:30$/)
+  expect(await rowSource($, 'Map the code')).toContain('>1:30<')
+})
+
+test('a snapshot with a span that ends before it starts is ignored whole', async ($, on) => {
+  world(on, { stored: { 'session:s1': snapshot({ agents: [run({ spans: [[NOW, NOW - 1000]], resumedAt: NOW - 60_000 })] }) } })
+  await start($)
+
+  expect((await alts($)).some(a => a.includes('Map the code'))).toBe(false)
+})
+
 test('a run still working when the process ended comes back interrupted', async ($, on) => {
   world(on, { stored: { 'session:s1': snapshot({ agents: [run({ status: 'running', endedAt: undefined, isStopRequested: true })] }) } })
   on('tool.call', () => ({ result: 'read' }))
@@ -811,6 +958,24 @@ test('an old run that works again goes on from its rebuilt row', async ($, on) =
   for await (const _ of stream as AsyncIterable<unknown>) void _
 
   expect((await alts($)).some(a => a.startsWith('Map the code:') && a.includes('running') && a.includes('$4.00, 1.0M tokens'))).toBe(true)
+})
+
+test('a rebuilt run is cut into spans at gaps longer than 15 minutes', async ($, on) => {
+  const { clock } = world(on, { cost: 3.25 })
+  const T0 = 3 * 3_600_000
+  const MIN = 60_000
+  const a1 = (request: string, ms: number): string => answer({ request, ms, agentId: 'a1' })
+  transcripts(
+    on,
+    files({
+      // 20 min of work with a 10-min gap inside, a wait of hours, then 1 min more.
+      [`${SUBS}/agent-a1.jsonl`]: lines(prompt({ ms: T0, agentId: 'a1' }), a1('r1', T0 - 10 * MIN), a1('r2', T0 - 20 * MIN), a1('r3', 90_000), a1('r4', 30_000)),
+    }),
+  )
+  await rebuiltStart($, clock)
+
+  expect(await totalOf($)).toMatch(/, 21:00$/)
+  expect(await rowSource($, 'Map the code')).toContain('>21:00<')
 })
 
 test('a second start in the process reads nothing again', async ($, on) => {

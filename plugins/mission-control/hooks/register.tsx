@@ -371,13 +371,52 @@ const fmtTime = (ms: number): string => {
   return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`
 }
 
-const elapsed = (a: AgentRun, at: number): number => (a.endedAt ?? Math.max(at, a.startedAt)) - a.startedAt
+// A run resumed more often than this merges the two spans with the shortest gap, gap included.
+const MAX_SPANS = 50
 
-// Time with at least one run working: the union of the rows' spans, so runs in
-// parallel count once and the gaps between them not at all.
+/** Where the run's last span starts. */
+const spanStart = (a: AgentRun): number => a.resumedAt ?? a.startedAt
+
+// A run's spans of work: the earlier ones, then the one it is in or ended last.
+const spansOf = (a: AgentRun, at: number): (readonly [number, number])[] => [
+  ...(a.spans ?? []),
+  [spanStart(a), a.endedAt ?? Math.max(at, spanStart(a))],
+]
+
+// At most `max` spans, in order: past it the two neighbours with the shortest
+// gap merge, that gap counted as work.
+const capSpans = (all: [number, number][], max: number): [number, number][] => {
+  const spans = [...all]
+  while (spans.length > Math.max(1, max)) {
+    let best = 0
+    let bestGap = Infinity
+    for (let i = 0; i + 1 < spans.length; i++) {
+      const gap = (spans[i + 1]?.[0] ?? 0) - (spans[i]?.[1] ?? 0)
+      if (gap < bestGap) [best, bestGap] = [i, gap]
+    }
+    const [x, y] = spans.slice(best, best + 2)
+    if (!x || !y) break
+    spans.splice(best, 2, [Math.min(x[0], y[0]), Math.max(x[1], y[1])])
+  }
+  return spans
+}
+
+// The run its parent resumes at `at`: the span it ended last joins the earlier
+// ones, and a new span opens, never before the closed one ends.
+const resumedRun = (a: AgentRun, at: number): AgentRun => {
+  const start = spanStart(a)
+  const spans = capSpans([...(a.spans ?? []), [start, Math.max(a.endedAt ?? at, start)]], MAX_SPANS)
+  const lastEnd = spans[spans.length - 1]?.[1] ?? at
+  return { ...a, spans, resumedAt: Math.max(at, lastEnd), status: 'running', endedAt: undefined }
+}
+
+const elapsed = (a: AgentRun, at: number): number => spansOf(a, at).reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0)
+
+// Time with at least one run working: the union of every run's spans, so runs
+// in parallel count once and the gaps between them not at all.
 const busy = (list: AgentRun[], at: number): number => {
   const spans = list
-    .map(a => [a.startedAt, a.endedAt ?? Math.max(at, a.startedAt)] as const)
+    .flatMap(a => spansOf(a, at))
     .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e))
     .sort((x, y) => x[0] - y[0])
   let sum = 0
@@ -1215,6 +1254,22 @@ const countOf = (v: unknown): number | undefined => (typeof v === 'number' && Nu
 const textOf = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
 const statusOf = (v: unknown): AgentStatus | undefined => STATUSES.find(s => s === v)
 
+// A run's earlier spans as a snapshot kept them: absent stays absent, anything
+// off is null, so the run and its snapshot are refused whole.
+const savedSpans = (v: unknown): [number, number][] | undefined | null => {
+  if (v === undefined) return undefined
+  if (!Array.isArray(v) || v.length > MAX_SPANS) return null
+  const spans: [number, number][] = []
+  for (const pair of v) {
+    const s = Array.isArray(pair) && pair.length === 2 ? countOf(pair[0]) : undefined
+    const e = Array.isArray(pair) && pair.length === 2 ? countOf(pair[1]) : undefined
+    const before = spans[spans.length - 1]?.[1] ?? 0
+    if (s === undefined || e === undefined || e < s || s < before) return null
+    spans.push([s, e])
+  }
+  return spans
+}
+
 // A run as a snapshot kept it; undefined when a field it needs is off. A stop
 // asked for in an earlier process is never carried over: the run would refuse
 // its tools when its parent resumes it.
@@ -1232,7 +1287,14 @@ const savedRun = (v: unknown): AgentRun | undefined => {
   const costUsd = countOf(v.costUsd)
   const steps = countOf(v.steps)
   const round = countOf(v.round)
+  const spans = savedSpans(v.spans)
+  const resumedAt = countOf(v.resumedAt)
+  // The last span opens after the earlier ones close.
+  const lastEnd = spans?.[spans.length - 1]?.[1]
   if (
+    spans === null ||
+    (v.resumedAt !== undefined && resumedAt === undefined) ||
+    (lastEnd !== undefined && (resumedAt === undefined || resumedAt < lastEnd)) ||
     id === undefined ||
     type === undefined ||
     description === undefined ||
@@ -1257,7 +1319,9 @@ const savedRun = (v: unknown): AgentRun | undefined => {
     effort: textOf(v.effort),
     status,
     startedAt,
+    resumedAt,
     endedAt: countOf(v.endedAt),
+    spans,
     contextTokens,
     contextMax,
     tokens,
@@ -1656,8 +1720,37 @@ const figuresOf = (thread: Thread): Figures & { last?: Request } => {
   }
 }
 
+// Between two answers of a run, a gap longer than this is time it waited for
+// its parent to resume it, not work. Shorter gaps hold tool calls (Bash waits
+// up to 10 min) and long model requests. In Claude Code's own files, about 9
+// in 10 gaps past 15 min end in a message from the parent or a notification;
+// the rest are tool calls that long (a foreground subagent), left out too.
+const IDLE_GAP_MS = 15 * 60_000
+
+// A rebuilt run's spans of work: from its first row, cut at every idle gap
+// between answers. A later span starts at its first answer, so the request
+// that opened it is left out.
+const workSpans = (startedAt: number, times: readonly number[]): [number, number][] => {
+  const spans: [number, number][] = []
+  let start = startedAt
+  let end = startedAt
+  let hasAnswer = false
+  for (const at of [...times].sort((x, y) => x - y)) {
+    if (hasAnswer && at - end > IDLE_GAP_MS) {
+      spans.push([start, end])
+      start = at
+    }
+    end = Math.max(end, at)
+    hasAnswer = true
+  }
+  spans.push([start, end])
+  return capSpans(spans, MAX_SPANS + 1)
+}
+
 const runOf = (agentId: string, meta: Meta, thread: Thread, status: AgentStatus, startedAt: number): AgentRun => {
   const { last, ...sums } = figuresOf(thread)
+  const all = workSpans(startedAt, [...thread.requests.values()].map(r => r.at))
+  const [resumedAt, endedAt] = all.pop() ?? [startedAt, startedAt]
   const model = last?.model ?? meta.model ?? ''
   return {
     id: agentId,
@@ -1669,7 +1762,8 @@ const runOf = (agentId: string, meta: Meta, thread: Thread, status: AgentStatus,
     effort: last?.effort ?? meta.effort,
     status,
     startedAt,
-    endedAt: last?.at ?? startedAt,
+    ...(all.length ? { resumedAt, spans: all } : {}),
+    endedAt,
     contextTokens: last ? inputOf(last.usage) + last.usage.output_tokens : 0,
     contextMax: windowOf(model),
     ...sums,
@@ -1947,6 +2041,14 @@ export const register: Register = on => {
     }
     // Before the request, so the engine's cost total holds none of it yet.
     await ensureSession($).catch(() => undefined)
+    // A run that had ended works again from the moment its request goes out,
+    // even if the request fails or brings no usage.
+    const resumedId = e.agentId
+    if (resumedId && (await read($, agents)).some(a => a.agentId === resumedId && a.status !== 'running')) {
+      const askedAt = await $.clock.now()
+      await update($, agents, list => list.map(a => (a.agentId === resumedId && a.status !== 'running' ? resumedRun(a, askedAt) : a)))
+      markDirty()
+    }
     const result = yield* next(e)
     const agentId = e.agentId
     const usage = result.usage
@@ -2020,8 +2122,10 @@ export const register: Register = on => {
     if (agentId) {
       const at = await $.clock.now()
       await update($, agents, list =>
-        list.map(a => {
-          if (a.agentId !== agentId) return a
+        list.map(was => {
+          if (was.agentId !== agentId) return was
+          // A resumed turn whose steps went unseen opens its span from the turn's length.
+          const a = was.status === 'running' ? was : resumedRun(was, at - Math.max(0, e.durationMs || 0))
           // A run whose steps went unseen still gets the turn's own sum.
           const fallback = a.steps === 0 && e.usage
           return {
@@ -2065,7 +2169,7 @@ export const register: Register = on => {
     const p: Panel = await read($, panel)
     const where: Env = await read($, env)
     const m: Main = await read($, main)
-    const at = Math.max(await read($, now), ...list.map(a => a.startedAt), 0)
+    const at = Math.max(await read($, now), ...list.map(spanStart), 0)
 
     // Families, newest first; a family stays together under Running
     // while any of its runs works, then moves to Finished as a whole.

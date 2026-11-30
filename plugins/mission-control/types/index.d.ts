@@ -14,8 +14,18 @@ export type AgentRun = {
   model: string
   effort?: string
   status: AgentStatus
+  /** First start. Rows are ordered by it. */
   startedAt: number
+  /** Start of the span the run is in or ended last; absent while it is `startedAt`. */
+  resumedAt?: number
+  /** End of that span; absent while the run works. */
   endedAt?: number
+  /**
+   * Earlier spans of work, `[start, end]`, oldest first, for a run its parent
+   * resumed. The gaps between spans are left out of its time. Absent on runs
+   * never resumed and on runs recorded before this field existed.
+   */
+  spans?: [number, number][]
   contextTokens: number
   contextMax: number
   tokens: number
