@@ -6,7 +6,7 @@ A Claude Code mod that shows your session and its subagents in a live side panel
 
 - Workspace: folder, parent path and git branch.
 - Main thread: model and effort, context used with a bar that turns from green to red, estimated cost, tokens sent and generated, and the 5-hour and 7-day limits.
-- Subagent totals: how many ran, how many are running or failed, tokens, cost and time.
+- Subagent totals: how many ran, how many are running or failed, tokens, cost and time. The time counts only the spans with at least one subagent working: runs in parallel count once and the gaps between runs do not count.
 - One row per subagent, under "Running" or "Finished", indented under the agent that started it. Each row has a pixel crab, the title, model, effort, agent type, steps, cost, time, context and tokens.
 
 ## Using the panel

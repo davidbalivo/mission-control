@@ -373,12 +373,31 @@ const fmtTime = (ms: number): string => {
 
 const elapsed = (a: AgentRun, at: number): number => (a.endedAt ?? Math.max(at, a.startedAt)) - a.startedAt
 
+// Time with at least one run working: the union of the rows' spans, so runs in
+// parallel count once and the gaps between them not at all.
+const busy = (list: AgentRun[], at: number): number => {
+  const spans = list
+    .map(a => [a.startedAt, a.endedAt ?? Math.max(at, a.startedAt)] as const)
+    .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e))
+    .sort((x, y) => x[0] - y[0])
+  let sum = 0
+  let curS = -Infinity
+  let curE = -Infinity
+  for (const [s, e] of spans) {
+    if (s > curE) {
+      if (curE > curS) sum += curE - curS
+      curS = s
+      curE = e
+    } else if (e > curE) curE = e
+  }
+  if (curE > curS) sum += curE - curS
+  return sum
+}
+
 const totals = (list: AgentRun[], at: number) => {
   const cost = list.reduce((s, a) => s + a.costUsd, 0)
   const tokens = list.reduce((s, a) => s + a.tokens, 0)
-  const start = Math.min(...list.map(a => a.startedAt))
-  const end = Math.max(...list.map(a => a.endedAt ?? Math.max(at, a.startedAt)))
-  return { cost, tokens, time: list.length ? end - start : 0 }
+  return { cost, tokens, time: busy(list, at) }
 }
 
 // ---------------------------------------------------------------------------

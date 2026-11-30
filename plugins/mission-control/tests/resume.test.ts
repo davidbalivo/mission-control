@@ -183,6 +183,23 @@ test('a resumed session shows its snapshot', async ($, on) => {
   expect(all.some(a => a.includes('Main thread: Opus 5.5 · high'))).toBe(true)
 })
 
+// The total time counts the spans with at least one run working: runs in
+// parallel once, the gaps between runs not at all.
+test('the subagents total time is the time some run was working', async ($, on) => {
+  const HOUR = 3_600_000
+  const agents = [
+    run({ id: 'a1', agentId: 'a1', startedAt: NOW - 3 * HOUR, endedAt: NOW - 3 * HOUR + 60_000 }),
+    run({ id: 'a2', agentId: 'a2', description: 'Run two', startedAt: NOW - 120_000, endedAt: NOW - 60_000 }),
+    run({ id: 'a3', agentId: 'a3', description: 'Run three', startedAt: NOW - 90_000, endedAt: NOW - 30_000 }),
+  ]
+  world(on, { stored: { 'session:s1': snapshot({ agents }) } })
+  await start($)
+
+  // 1 minute alone, then 1:30 with two runs overlapping. Not 2:59:30 from first start to last end.
+  const total = (await alts($)).find(a => a.startsWith('Subagents:'))
+  expect(total).toMatch(/, 2:30$/)
+})
+
 test('a run still working when the process ended comes back interrupted', async ($, on) => {
   world(on, { stored: { 'session:s1': snapshot({ agents: [run({ status: 'running', endedAt: undefined, isStopRequested: true })] }) } })
   on('tool.call', () => ({ result: 'read' }))
