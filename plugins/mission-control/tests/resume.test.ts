@@ -38,7 +38,6 @@ const world = (on: On, options: { id?: string; stored?: Record<string, unknown> 
   on('session.id', () => ({ value: session.id }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
-  on('classic.SessionStart', () => ({}))
   on('session.root', () => ({ value: '/home/me/repo' }))
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('session.usage', () => ({
@@ -247,7 +246,7 @@ test('an unreadable store is never written over', async ($, on) => {
 })
 
 test('a clear writes the old session and leaves the new one empty', async ($, on) => {
-  const { store, session } = world(on)
+  const { store, clock, session } = world(on)
   const state = heldState(on)
   answerSteps(on)
   await start($)
@@ -255,7 +254,7 @@ test('a clear writes the old session and leaves the new one empty', async ($, on
   await end($, 'clear')
   session.id = 's2'
   state.reset()
-  await $.classic.SessionStart({ source: 'clear' })
+  await clock.advance(1000)
   await mainStep($)
   await end($, 'other', 's2')
 
@@ -263,14 +262,14 @@ test('a clear writes the old session and leaves the new one empty', async ($, on
   expect(store.get('session:s2')).toEqual(expect.objectContaining({ agents: [], main: expect.objectContaining({ tokens: 1000 }) }))
 })
 
-test('a resume inside the process brings the other session back at its SessionStart', async ($, on) => {
-  const { session } = world(on, { stored: { 'session:s2': snapshot() } })
+test('a resume inside the process brings the other session back at the next tick', async ($, on) => {
+  const { clock, session } = world(on, { stored: { 'session:s2': snapshot() } })
   const state = heldState(on)
   await start($)
   await end($, 'other')
   session.id = 's2'
   state.reset()
-  await $.classic.SessionStart({ source: 'resume' })
+  await clock.advance(1000)
 
   const all = await alts($)
   expect(all.some(a => a.includes('$12.5 ·') && a.includes('2.0M tokens'))).toBe(true)
@@ -776,7 +775,7 @@ test("a rebuild that lands after the process moved on leaves the new session's f
   await end($, 'other')
   session.id = 's2'
   state.reset()
-  await $.classic.SessionStart({ source: 'resume' })
+  await clock.advance(1000)
   release()
   await clock.settle()
 

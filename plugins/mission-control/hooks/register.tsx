@@ -1295,9 +1295,9 @@ async function readSnapshot($: EngineInterface, id: string): Promise<Snapshot | 
 }
 
 // Puts the session's snapshot back, once per session and before its figures
-// move: at `session.start`, at the classic SessionStart of a `/clear`,
-// `/resume` or `/branch` in the process (no `session.start` there), and at any
-// tick, model request or write that finds the session under a new id. Atoms
+// move: at `session.start`, and at any tick, model request or write that
+// finds the session under a new id (a `/clear`, `/resume` or `/branch` in the
+// process raises no `session.start`). Atoms
 // that already belong to the session (a hot reload) are left alone. With no
 // snapshot, a session that already cost something the panel did not see shows
 // the engine's own total, marked as restored. A session with no snapshot, or
@@ -2037,15 +2037,6 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     if (next.budget.remainingMs >= SNAP_END_MIN_MS) await persist($, e.sessionId).catch(() => undefined)
     return next(e)
-  })
-
-  // A `/clear`, `/resume` or `/branch` inside the process raises no
-  // `session.start`, only the classic SessionStart, once the engine has reset
-  // `$.state`: the new session's snapshot comes back here.
-  on('classic.SessionStart', async ($, e, next) => {
-    const result = await next(e)
-    if (e.source !== 'startup') await ensureSession($).catch(() => undefined)
-    return result
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
