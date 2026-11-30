@@ -180,7 +180,7 @@ test('a resumed session shows its snapshot', async ($, on) => {
   const all = await alts($)
   expect(all.some(a => a.includes('$12.5 ·') && a.includes('2.0M tokens') && !a.includes('~$'))).toBe(true)
   expect(all.some(a => a.includes('Map the code') && a.includes('finished'))).toBe(true)
-  expect(all.some(a => a.includes('Main thread: Opus 5.5 · high'))).toBe(true)
+  expect(all.some(a => a.includes('Orchestrator: Opus 5.5 · high'))).toBe(true)
 })
 
 // The total time counts the spans with at least one run working: runs in
@@ -203,18 +203,21 @@ test('the usage table sums the main thread and the subagents', async ($, on) => 
   world(on, { stored: { 'session:s1': snapshot() } })
   await start($)
 
-  // Main thread $12.5 and 2.0M tokens, one subagent $4.00 and 1.0M tokens.
-  expect(await usageOf($)).toBe('Usage: Main thread $12.5, 2.0M tokens; Subagents $4.00, 1.0M tokens, 0:30; Total $16.5, 3.0M tokens')
+  // Orchestrator $12.5 and 2.0M tokens, one subagent $4.00 and 1.0M tokens.
+  expect(await usageOf($)).toBe('Usage: Orchestrator $12.5, 2.0M tokens; Subagents $4.00, 1.0M tokens, 0:30; Total $16.5, 3.0M tokens')
   // Only the total's cost is teal.
   const source = await rowSource($, 'Usage')
   expect(source.match(/class="mvC"[^>]*>[^<]*</g)?.map(m => m.slice(m.lastIndexOf('>') + 1, -1))).toEqual(['$16.5'])
+  // The subagents' row shows the bare count, with no word after it.
+  expect(source).toContain('<tspan class="ml">1</tspan>')
+  expect(source).not.toMatch(/>\s*agents?</)
 })
 
 test('before any subagent the table holds the main thread alone, its cost teal', async ($, on) => {
   world(on, { stored: { 'session:s1': snapshot({ agents: [] }) } })
   await start($)
 
-  expect(await usageOf($)).toBe('Usage: Main thread $12.5, 2.0M tokens')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $12.5, 2.0M tokens')
   const source = await rowSource($, 'Usage')
   expect(source.match(/class="mvC"[^>]*>[^<]*</g)?.map(m => m.slice(m.lastIndexOf('>') + 1, -1))).toEqual(['$12.5'])
   expect(source).not.toContain('Subagents')
@@ -408,7 +411,7 @@ test('the main thread counts its turns, not the waits between them', async ($, o
   await clock.advance(30_000)
   await endTurn($, 'm2', 30_000)
 
-  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 1:30')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 1:30')
 })
 
 test('a main-thread turn in progress counts as it goes', async ($, on) => {
@@ -418,7 +421,7 @@ test('a main-thread turn in progress counts as it goes', async ($, on) => {
   await startTurn($, 'm1')
   await clock.advance(45_000)
 
-  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:45')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 0:45')
 })
 
 test('the total time counts the main thread and the subagents once where they overlap', async ($, on) => {
@@ -434,7 +437,7 @@ test('the total time counts the main thread and the subagents once where they ov
   await completeA1($, 't1')
 
   // Main 0:00-2:00, the subagent 1:00-3:00: three minutes of work, not four.
-  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 2:00; Subagents $0.00, 0 tokens, 2:00; Total $0.00, 0 tokens, 3:00')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 2:00; Subagents $0.00, 0 tokens, 2:00; Total $0.00, 0 tokens, 3:00')
 })
 
 test('a turn whose start went unheard takes its length, never the turn before it', async ($, on) => {
@@ -448,7 +451,7 @@ test('a turn whose start went unheard takes its length, never the turn before it
   // Says it lasted an hour: only the 10 s since the last turn ended count.
   await endTurn($, 'm2', 3_600_000)
 
-  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 1:10')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 1:10')
 })
 
 test('a turn left open by a start with no end is dropped, never stretched over the wait', async ($, on) => {
@@ -461,7 +464,7 @@ test('a turn left open by a start with no end is dropped, never stretched over t
   await clock.advance(30_000)
   await endTurn($, 'm2', 30_000)
 
-  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:30')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 0:30')
 })
 
 test('a start heard after its own end opens nothing', async ($, on) => {
@@ -473,7 +476,7 @@ test('a start heard after its own end opens nothing', async ($, on) => {
   await startTurn($, 'm1')
   await clock.advance(3_600_000)
 
-  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:10')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 0:10')
 })
 
 test('main-thread calls waiting in parallel keep the turn paused until the last returns', async ($, on) => {
@@ -495,7 +498,7 @@ test('main-thread calls waiting in parallel keep the turn paused until the last 
   await endTurn($, 'm1', 19_000)
 
   // 5 s before the calls and 5 s after the last one: not the 6 s the second ran alone.
-  expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:10')
+  expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 0:10')
 })
 
 for (const tool of ['AskUserQuestion', 'Agent'] as const) {
@@ -519,7 +522,7 @@ for (const tool of ['AskUserQuestion', 'Agent'] as const) {
     await endTurn($, 'm1', 39_000)
 
     // 10 s before the call and 20 s after it, not the 9 s it waited.
-    expect(await usageOf($)).toBe('Usage: Main thread $0.00, 0 tokens, 0:30')
+    expect(await usageOf($)).toBe('Usage: Orchestrator $0.00, 0 tokens, 0:30')
   })
 }
 
@@ -810,7 +813,7 @@ const rebuiltStart = async ($: Engine, clock: MockClock): Promise<void> => {
   await clock.settle()
 }
 
-const header = (all: string[]): string => all.find(a => a.includes('Main thread')) ?? ''
+const header = (all: string[]): string => all.find(a => a.includes('Orchestrator')) ?? ''
 
 test('a session with no snapshot is rebuilt from its transcript files', async ($, on) => {
   const { clock } = world(on, { cost: 3.25 })
@@ -1204,7 +1207,7 @@ test('a rebuilt main thread counts its turns, not the waits between them', async
   )
   await rebuiltStart($, clock)
 
-  expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 1:30')
+  expect(await usageOf($)).toContain('Orchestrator $8.00, 2.0M tokens, 1:30')
 })
 
 // An answer that calls `tool`, as the main file keeps it.
@@ -1231,7 +1234,7 @@ test('a rebuilt turn that goes on hours later with no row of its own leaves the 
   )
   await rebuiltStart($, clock)
 
-  expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 0:20')
+  expect(await usageOf($)).toContain('Orchestrator $8.00, 2.0M tokens, 0:20')
 })
 
 test('a rebuilt turn leaves out the wait for the person to answer a question', async ($, on) => {
@@ -1246,7 +1249,7 @@ test('a rebuilt turn leaves out the wait for the person to answer a question', a
   )
   await rebuiltStart($, clock)
 
-  expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 0:30')
+  expect(await usageOf($)).toContain('Orchestrator $8.00, 2.0M tokens, 0:30')
 })
 
 test('a hot reload from a copy that kept no turns takes them from the transcript', async ($, on) => {
@@ -1265,7 +1268,7 @@ test('a hot reload from a copy that kept no turns takes them from the transcript
   await rebuiltStart($, clock)
 
   // The figures stay as they were; the turn's 21 s come from the file.
-  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:21')
+  expect(await usageOf($)).toContain('Orchestrator $12.5, 2.0M tokens, 0:21')
 })
 
 test('a snapshot from 0.9.7, with live turns only, takes the earlier ones from the transcript', async ($, on) => {
@@ -1276,7 +1279,7 @@ test('a snapshot from 0.9.7, with live turns only, takes the earlier ones from t
   await rebuiltStart($, clock)
 
   // 20 s and 5 s from the file, which holds the live turn too: counted once.
-  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:25')
+  expect(await usageOf($)).toContain('Orchestrator $12.5, 2.0M tokens, 0:25')
 })
 
 test("the main thread's turns are read back even when a subagent's meta is missing", async ($, on) => {
@@ -1285,7 +1288,7 @@ test("the main thread's turns are read back even when a subagent's meta is missi
   const { reads } = transcripts(on, rest)
   await rebuiltStart($, clock)
 
-  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:21')
+  expect(await usageOf($)).toContain('Orchestrator $12.5, 2.0M tokens, 0:21')
   // Only the main file is read for the turns.
   expect(reads().every(r => r.startsWith(`read ${MAIN} `))).toBe(true)
 })
@@ -1309,7 +1312,7 @@ test('rebuilt parallel waits stay cut until the last one returns', async ($, on)
   )
   await rebuiltStart($, clock)
 
-  expect(await usageOf($)).toContain('Main thread $12.0, 3.0M tokens, 0:30')
+  expect(await usageOf($)).toContain('Orchestrator $12.0, 3.0M tokens, 0:30')
 })
 
 test('a rebuilt interruption leaves out the wait before the next message', async ($, on) => {
@@ -1332,7 +1335,7 @@ test('a rebuilt interruption leaves out the wait before the next message', async
   )
   await rebuiltStart($, clock)
 
-  expect(await usageOf($)).toContain('Main thread $8.00, 2.0M tokens, 0:50')
+  expect(await usageOf($)).toContain('Orchestrator $8.00, 2.0M tokens, 0:50')
 })
 
 test('a second start in the process reads nothing again', async ($, on) => {
@@ -1353,7 +1356,7 @@ test('a snapshot whose turns were read back and no estimate mark reads no transc
   await rebuiltStart($, clock)
 
   expect(reads()).toEqual([])
-  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:30')
+  expect(await usageOf($)).toContain('Orchestrator $12.5, 2.0M tokens, 0:30')
 })
 
 test('a snapshot saved before the turns were kept takes them from the transcript, figures unchanged', async ($, on) => {
@@ -1363,5 +1366,5 @@ test('a snapshot saved before the turns were kept takes them from the transcript
   await rebuiltStart($, clock)
 
   // The snapshot's $12.5 and 2.0M tokens stay; the turn's 21 s come from the file.
-  expect(await usageOf($)).toContain('Main thread $12.5, 2.0M tokens, 0:21')
+  expect(await usageOf($)).toContain('Orchestrator $12.5, 2.0M tokens, 0:21')
 })

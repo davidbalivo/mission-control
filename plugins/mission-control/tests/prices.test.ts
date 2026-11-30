@@ -335,5 +335,5 @@ test("the main thread's steps price hour-long writes", async ($, on) => {
   const ui = await $.ui.mount({ plugin: 'mission-control', surface: 'desktop', component: 'Pane', requestId: 'mission-control', props: PANE })
   const rows = await ui.findAll({ type: 'Svg' })
   await ui.unmount()
-  expect(rows.map(r => String(r.props.alt)).some(a => a.includes('Main thread') && a.includes('$8.00 ·'))).toBe(true)
+  expect(rows.map(r => String(r.props.alt)).some(a => a.includes('Orchestrator') && a.includes('$8.00 ·'))).toBe(true)
 })

@@ -30,12 +30,12 @@ const PANE = 'mission-control'
 const S = {
   pane: 'Mission Control',
   repo: 'Repo',
-  mainThread: 'Main thread',
+  mainThread: 'Orchestrator',
   subagents: 'Subagents',
   usage: 'Usage',
   total: 'Total',
   context: 'Context',
-  cost: 'Cost',
+  cost: 'USD',
   tokens: 'Tokens',
   time: 'Time',
   collapse: 'Collapse',
@@ -52,8 +52,6 @@ const S = {
   isStopped: 'stopped',
   isInterrupted: 'interrupted',
   stopping: 'stopping',
-  agent: 'agent',
-  agents: 'agents',
   opened: 'opened',
   closed: 'closed',
   sub: 'sub',
@@ -591,7 +589,7 @@ const familiesOf = (list: AgentRun[]): Family[] => {
 // grey text in three steps, one hue per state, every color with a dark variant.
 // Text passes 4.5:1 and marks 3:1 on #FFFFFF / #1F1F1E. `.cR` running, `.cF`
 // failed, `.cG` `.cW` `.cO` `.cF` the header's context by level (green, amber,
-// orange, red), `.bf` an agent's body (`--b`), `.card` the usage card's soft fill.
+// orange, red), `.bf` an agent's body (`--b`), `.card` the header cards' soft fill.
 // Metrics: `.mvC` teal only for the session's total cost in the usage table;
 // every other cost, time, context and tokens in the grey `.ml`; the words
 // `ctx`, `in`, `out` and the agent type lighter still, `.mk`
@@ -801,14 +799,14 @@ const spaced = (groups: Figure[][], maxW: number, y: number, size = SIZE): strin
   return out.join('')
 }
 
-// The header: the repo on top, the session's usage in one card below.
+// The header: the repo on top, the main thread's card below.
 // Top line: the folder, its parent path and the git branch in a pill, with no
-// title. Below it a soft card holds the usage in two sections, Main thread and
-// Subagents, each under its title; the card starts in this SVG and ends in the
-// subagents' one, stacked right under it. Right of the time column the rows
-// keep room for their status mark and fold arrow (ARROW_W + ROW_GAP); the card
-// takes that room as its right margin outside plus PAD inside, and mirrors both
-// on the left, so the right side keeps the agent rows' columns.
+// title. Below it a soft card holds the main thread under its title; the usage
+// table has a card of its own, in the next SVG, CARD_GAP_BELOW under this one.
+// Right of the time column the rows keep room for their status mark and fold
+// arrow (ARROW_W + ROW_GAP); each card takes that room as its right margin
+// outside plus PAD inside, and mirrors both on the left, so the right side
+// keeps the agent rows' columns.
 // Main thread: two rows mirrored around the context bar. On the left the model
 // over the tokens sent and generated; on the right two columns that share the agent rows'
 // cost and time edges: the context percentage over one limit, the context
@@ -818,11 +816,10 @@ const PAD = 12
 const cardInset = (): number => ARROW_W + ROW_GAP - PAD
 const CARD_R = 8
 const TITLE_GAP = 25
-const SECTION_GAP = 44
 const Y_ID = 22
 const CARD_TOP = 40
-// Air inside the card above its first title and below its last figures,
-// and below the card before the agent list.
+// Air inside a card above its title and below its last figures, and below
+// each card: between the two cards and before the agent list.
 const CARD_PAD_TOP = 32
 const CARD_PAD_BOTTOM = 24
 const CARD_GAP_BELOW = 16
@@ -831,9 +828,19 @@ const Y_ROW1 = Y_TITLE + TITLE_GAP
 const BAR_Y = Y_ROW1 + 9
 const BAR_H = 4
 const Y_ROW2 = BAR_Y + BAR_H + 9 + 9
-const HEADER_H = Y_ROW2 + 12
+const MAIN_BOTTOM = Y_ROW2 + CARD_PAD_BOTTOM
+const HEADER_H = MAIN_BOTTOM + CARD_GAP_BELOW
 const SIZE = 12
 const SIZE_KEY = 13
+
+// A card's soft fill from (x1, y1) to (x2, y2), every corner rounded.
+const cardPath = (x1: number, y1: number, x2: number, y2: number): string => {
+  const r = CARD_R
+  return (
+    `<path class="card" d="M${x1} ${y1 + r}a${r} ${r} 0 0 1 ${r} -${r}H${x2 - r}a${r} ${r} 0 0 1 ${r} ${r}` +
+    `V${y2 - r}a${r} ${r} 0 0 1 -${r} ${r}H${x1 + r}a${r} ${r} 0 0 1 -${r} -${r}Z"/>`
+  )
+}
 
 const headerSvg = (W: number, where: Env, m: Main): string => {
   const [, c2, c3] = rowEdges(W)
@@ -894,7 +901,7 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
     W,
     HEADER_H,
     `${svgText(x0, Y_ID, 14, 'ml', xml(folder), BOLD)}${path}${pill}
-<path class="card" d="M${cx} ${CARD_TOP + CARD_R}a${CARD_R} ${CARD_R} 0 0 1 ${CARD_R} -${CARD_R}H${cardW - CARD_R}a${CARD_R} ${CARD_R} 0 0 1 ${CARD_R} ${CARD_R}V${HEADER_H}H${cx}Z"/>
+${cardPath(cx, CARD_TOP, cardW, MAIN_BOTTOM)}
 ${sectionTitle(x0, Y_TITLE, S.mainThread)}
 ${svgText(x0, Y_ROW1, SIZE, 's', model)}
 ${svgText(c2, Y_ROW1, SIZE_KEY, pctClass, `${pct}%`, END + BOLD)}${ctxTokens ? svgText(c3, Y_ROW1, SIZE, 'ml', ctxTokens, END) : ''}
@@ -904,17 +911,17 @@ ${limits}`,
   )
 }
 
-// The session's usage, the card's second section: a small table with the main
+// The session's usage, a card of its own: a small table with the main
 // thread, the subagents and their total under a rule. Before any subagent the
 // table holds the main thread alone, its cost then the session's, in teal.
-// The title SECTION_GAP below the main thread's last row, with the column
-// labels on its line while 24 px stay between them, else LABELS_DROP lower;
-// the first row TITLE_GAP below the labels, the next ones USAGE_LINE apart, on
-// the agent rows' columns; then the card's rounded bottom. The subagents' row
+// The title CARD_PAD_TOP below the card's top, with the column labels on its
+// line while 24 px stay between them, else LABELS_DROP lower; the first row
+// TITLE_GAP below the labels, the next ones USAGE_LINE apart, on the agent
+// rows' columns; then the card's rounded bottom. The subagents' row
 // names how many runs there are, then how many still work and how many failed.
 // The parts' figures in the grey `.ml` at SIZE; the total bold, and its cost
 // the table's only colored figure, one step larger, as the main thread's alone.
-const SUB_TITLE = Y_ROW2 + SECTION_GAP - HEADER_H
+const SUB_TITLE = CARD_PAD_TOP
 const LABELS_DROP = 19
 const USAGE_LINE = 22
 // The rule sits RULE_ABOVE under the subagents' row; the total USAGE_LINE under the rule.
@@ -966,7 +973,7 @@ const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readon
   const subName = spaced(
     [
       [name(S.subagents)],
-      [labelled(String(list.length), list.length === 1 ? S.agent : S.agents, 'after')],
+      [{ w: textWidth(String(list.length), SIZE), body: `<tspan class="ml">${list.length}</tspan>` }],
       running ? [labelled(String(running), S.isRunning, 'after')] : [],
       failed ? [failedFigure] : [],
     ].filter(g => g.length),
@@ -975,7 +982,7 @@ const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readon
   )
   const isAlone = !hasSubagents(list)
   const mainRow =
-    svgText(x0, yMain, SIZE, 's', xml(S.mainThread)) +
+    svgText(x0, yMain, SIZE, 's', xml(fitText(S.mainThread, SIZE, c1 - x0 - textWidth(fmtTokens(m.tokens), SIZE) - 16))) +
     svgText(c1, yMain, SIZE, 'ml', xml(fmtTokens(m.tokens)), END) +
     (isAlone ? svgText(c2, yMain, SIZE_TOTAL, 'mvC', xml(mainCost(m)), END + BOLD) : svgText(c2, yMain, SIZE, 'ml', xml(mainCost(m)), END)) +
     (hasMainTime(m) ? svgText(c3, yMain, SIZE, 'ml', xml(fmtTime(mainTime(m, at))), END) : '')
@@ -996,7 +1003,7 @@ const usageSvg = (W: number, m: Main, t: ReturnType<typeof totals>, list: readon
   return svg(
     W,
     H,
-    `<path class="card" d="M${cx} 0H${cardW}V${bottom - CARD_R}a${CARD_R} ${CARD_R} 0 0 1 -${CARD_R} ${CARD_R}H${cx + CARD_R}a${CARD_R} ${CARD_R} 0 0 1 -${CARD_R} -${CARD_R}Z"/>
+    `${cardPath(cx, 0, cardW, bottom)}
 ${sectionTitle(x0, SUB_TITLE, S.usage)}
 ${svgText(c1, yLab, 11, 'mk', S.tokens, END)}${svgText(c2, yLab, 11, 'mk', S.cost, END)}${svgText(c3, yLab, 11, 'mk', S.time, END)}
 ${mainRow}${subRow}${totalRow}`,
@@ -2621,8 +2628,8 @@ export const register: Register = on => {
       // Buttons no longer drawn are let go.
       for (const key of keptButtons.keys()) if (!drawnKeys.has(key)) keptButtons.delete(key)
       // Sections PANE_GAP rows apart. Inside a section nothing comes between:
-      // the header's card goes on in the subagents' drawing, and each list's
-      // rows stack right under its title.
+      // the header's drawing ends with the gap above the usage card, and each
+      // list's rows stack right under its title.
       return (
         <Box flexDirection="column" gap={PANE_GAP} paddingX={pad} paddingTop={PANE_TOP}>
           <Box key="head" flexDirection="column">
