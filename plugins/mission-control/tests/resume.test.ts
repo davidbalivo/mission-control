@@ -15,7 +15,9 @@ const NOW = 1_795_000_000_000
 const SESSION = 's1'
 
 // `session.id` answers `session.id` as it stands: a test moves it to switch sessions.
-type World = { store: Map<string, unknown>; clock: MockClock; session: { id: string } }
+// `refused` holds the store keys whose reads are refused, and KEYS refuses `store.keys`.
+type World = { store: Map<string, unknown>; clock: MockClock; session: { id: string }; refused: Set<string> }
+const KEYS = '(keys)'
 
 // The engine beneath the plugin: session `id`, the store holding `stored` (or
 // refusing every read when 'broken'), and the engine's cost total `cost`.
@@ -23,9 +25,10 @@ const world = (on: On, options: { id?: string; stored?: Record<string, unknown> 
   const { id = SESSION, stored = {}, cost } = options
   const session = { id }
   const store = new Map<string, unknown>(stored === 'broken' ? [] : Object.entries(stored))
+  const refused = new Set<string>()
   const clock = mock.clock(on, { now: NOW })
   mock.env(on, { HOME: '/home/me' })
-  on('store.get', (_, e) => (stored === 'broken' ? { deny: 'store unreadable' } : { value: store.get(e.key) }))
+  on('store.get', (_, e) => (stored === 'broken' || refused.has(e.key) ? { deny: 'store unreadable' } : { value: store.get(e.key) }))
   on('store.set', (_, e) => {
     store.set(e.key, JSON.parse(JSON.stringify(e.value)))
     return { value: undefined }
@@ -34,7 +37,7 @@ const world = (on: On, options: { id?: string; stored?: Record<string, unknown> 
     store.delete(e.key)
     return { value: undefined }
   })
-  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.keys', () => (refused.has(KEYS) ? { deny: 'store unreadable' } : { value: [...store.keys()] }))
   on('session.id', () => ({ value: session.id }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
@@ -51,7 +54,7 @@ const world = (on: On, options: { id?: string; stored?: Record<string, unknown> 
   on('http.fetch', () => ({ deny: 'offline' }))
   on('agent.spawn', () => ({ agentId: 'a1', model: 'claude-opus-5-5' }))
   on('turn.complete', () => ({ text: 'Done' }))
-  return { store, clock, session }
+  return { store, clock, session, refused }
 }
 
 // `$.state` held by the test, so it can be reset as the engine resets it when a
@@ -984,6 +987,153 @@ test('a run referenced but never written down is left out, the rest rebuilt', as
   const all = await alts($)
   expect(header(all)).toContain('$4.00 · 1.0M tokens')
   expect(all.filter(a => a.includes(', finished, '))).toHaveLength(1)
+})
+
+// An Agent call's result in the main file: it names the run it launched.
+const launched = (agentId: string, ms: number): string =>
+  JSON.stringify({
+    type: 'user',
+    timestamp: ago(ms),
+    sessionId: SESSION,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `toolu_${agentId}`, content: [{ type: 'text', text: `Async agent launched successfully.\nagentId: ${agentId}` }] }] },
+    toolUseResult: { isAsync: true, status: 'async_launched', agentId, description: 'Launched' },
+  })
+
+// A rewind in the desktop app, or `--fork-session`: the main thread copied
+// under the new id, rows rewritten to it, no run file copied.
+const forkMain = (...rows: string[]): Record<string, string> => ({
+  [MAIN]: lines(prompt({ ms: 120_000 }), answer({ request: 'r1', ms: 100_000 }), ...rows),
+})
+
+test("a fork that copied no run files takes its origin's runs from the origin's snapshot", async ($, on) => {
+  const origin = snapshot({
+    agents: [
+      run({ description: 'Earlier audit', costUsd: 2.5 }),
+      run({ id: 'a2', agentId: 'a2', description: 'Still going', status: 'running', endedAt: undefined, costUsd: 1 }),
+    ],
+  })
+  const { clock, store } = world(on, { cost: 7.5, stored: { [`session:${ORIGIN}`]: origin } })
+  transcripts(on, forkMain(launched('a1', 95_000), launched('a2', 94_000)))
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(all.some(a => a.startsWith('Earlier audit: Opus 5.5, finished, $2.50'))).toBe(true)
+  // A run left working when the origin's process ended comes back interrupted, as on a resume.
+  expect(all.find(a => a.startsWith('Still going:'))?.split(', ')[1]).toBe('interrupted')
+  // The main thread's own requests only; the runs bring their own cost.
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(header(all)).not.toContain('~$')
+  const usage = await usageOf($)
+  expect(usage).toMatch(/^Usage: Main \$4\.00, 1\.0M tokens, [^;]+; Subagents \$3\.50, 2\.0M tokens, [^;]+; Session \$7\.50, 3\.0M tokens/)
+  expect(usage).not.toContain('~$')
+  // The origin's snapshot is only read.
+  expect(store.get(`session:${ORIGIN}`)).toEqual(origin)
+})
+
+test("a borrowed run brings the runs it started from the origin's snapshot", async ($, on) => {
+  const origin = snapshot({
+    agents: [
+      run({ description: 'Earlier audit' }),
+      run({ id: 'a2', agentId: 'a2', parentAgentId: 'a1', description: 'Inner run' }),
+      run({ id: 'a3', agentId: 'a3', description: 'Not in this fork' }),
+    ],
+  })
+  const { clock } = world(on, { cost: 7.5, stored: { [`session:${ORIGIN}`]: origin } })
+  transcripts(on, forkMain(launched('a1', 95_000)))
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(all.some(a => a.startsWith('Earlier audit:') && a.includes('1 sub'))).toBe(true)
+  expect(all.some(a => a.startsWith('↳ Inner run:'))).toBe(true)
+  // Launched after the fork point in the origin: this fork never had it.
+  expect(all.some(a => a.startsWith('Not in this fork:'))).toBe(false)
+})
+
+test('a snapshot holding other runs adds nothing to a fork', async ($, on) => {
+  const other = snapshot({ agents: [run({ id: 'b1', agentId: 'b1', description: 'Other session run' })] })
+  const { clock } = world(on, { cost: 7.5, stored: { 'session:0a1b2c3d-0000-4000-8000-00000000ffff': other } })
+  transcripts(on, forkMain(launched('a1', 95_000)))
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(header(all)).not.toContain('~$')
+  expect(all.some(a => a.startsWith('Other session run:'))).toBe(false)
+  expect(all.some(a => a.includes('No subagents yet'))).toBe(true)
+})
+
+for (const [name, refuse] of [
+  ['a refused list of the store', KEYS],
+  ["a refused read of the origin's snapshot", `session:${ORIGIN}`],
+] as const) {
+  test(`${name} leaves the fork marked, and a later resume borrows its runs`, async ($, on) => {
+    const stored = { [`session:${ORIGIN}`]: snapshot({ agents: [run({ description: 'Earlier audit' })] }) }
+    const { clock, session, store, refused } = world(on, { id: 's0', cost: 7.5, stored })
+    const state = heldState(on)
+    transcripts(on, forkMain(launched('a1', 95_000)))
+    // The fork comes in inside the process, after the start's eviction, which
+    // would drop a snapshot it cannot read.
+    await rebuiltStart($, clock)
+    await end($, 'other', 's0')
+    refused.add(refuse)
+    session.id = SESSION
+    state.reset()
+    await clock.advance(1000)
+    await clock.settle()
+
+    expect(header(await alts($))).toContain('~$7.50')
+    await end($)
+    // Nothing borrowed was kept: the next resume rebuilds again.
+    expect(JSON.stringify(store.get('session:s1') ?? null)).not.toContain('Earlier audit')
+
+    // Away and back in the process: the session is rebuilt again.
+    refused.clear()
+    session.id = 's2'
+    state.reset()
+    await clock.advance(1000)
+    session.id = SESSION
+    state.reset()
+    await clock.advance(1000)
+    await clock.settle()
+
+    const all = await alts($)
+    expect(all.some(a => a.startsWith('Earlier audit:'))).toBe(true)
+    expect(header(all)).toContain('$4.00 · 1.0M tokens')
+    expect(header(all)).not.toContain('~$')
+  })
+}
+
+test('a damaged origin snapshot is skipped and the rest rebuilt', async ($, on) => {
+  const { clock } = world(on, { cost: 7.5, stored: { [`session:${ORIGIN}`]: { ...snapshot({ agents: [run({ description: 'Earlier audit' })] }), savedAt: 'yesterday' } } })
+  transcripts(on, forkMain(launched('a1', 95_000)))
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(header(all)).not.toContain('~$')
+  expect(all.some(a => a.startsWith('Earlier audit:'))).toBe(false)
+})
+
+test('a run launched after the restore is not borrowed', async ($, on) => {
+  const { clock } = world(on, { cost: 7.5, stored: { [`session:${ORIGIN}`]: snapshot({ agents: [run({ description: 'Earlier audit' })] }) } })
+  transcripts(on, forkMain(launched('a1', -5000)))
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(header(all)).toContain('$4.00 · 1.0M tokens')
+  expect(all.some(a => a.startsWith('Earlier audit:'))).toBe(false)
+})
+
+test('a launched run with its own file is rebuilt from it, never taken from another snapshot', async ($, on) => {
+  const origin = snapshot({ agents: [run({ description: 'Earlier audit' })] })
+  const { clock } = world(on, { cost: 7.5, stored: { [`session:${ORIGIN}`]: origin } })
+  transcripts(on, files({ [MAIN]: lines(prompt({ ms: 120_000 }), answer({ request: 'r1', ms: 100_000 }), launched('a1', 95_000)) }))
+  await rebuiltStart($, clock)
+
+  const all = await alts($)
+  expect(all.filter(a => a.includes(', finished, '))).toHaveLength(1)
+  expect(all.some(a => a.startsWith('Map the code:'))).toBe(true)
+  expect(all.some(a => a.startsWith('Earlier audit:'))).toBe(false)
 })
 
 for (const [name, row] of [

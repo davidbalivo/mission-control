@@ -1766,7 +1766,6 @@ const NO_FIGURES: Figures = { tokens: 0, inputTokens: 0, outputTokens: 0, costUs
 
 /** One model request as a transcript kept it. */
 type Request = { readonly model: string; readonly usage: Usage; readonly effort?: string; readonly at: number }
-/** One file's requests by request id, and for a subagent its first row's time and session. */
 /**
  * One mark of the main thread's file for its turns: a row that opens a turn,
  * an answer (with a tool call, or one that waits on the person or on a
@@ -1780,7 +1779,18 @@ type TurnMark = {
   /** An answer's calls that wait on the person or on a subagent, or the calls a result answers. */
   readonly ids?: readonly string[]
 }
-type Thread = { readonly requests: Map<string, Request>; readonly marks: TurnMark[]; firstAt?: number; originId?: string }
+/**
+ * One file's requests by request id; for the main thread its turn marks and
+ * the runs it launched before the cut; for a subagent its first row's time
+ * and session.
+ */
+type Thread = {
+  readonly requests: Map<string, Request>
+  readonly marks: TurnMark[]
+  readonly launched: Set<string>
+  firstAt?: number
+  originId?: string
+}
 /** How a run ended, as a task notification said it. */
 type Notice = { readonly agentId: string; readonly status: AgentStatus; readonly at: number }
 /** What every file read so far said of the runs. */
@@ -1798,6 +1808,10 @@ type Meta = {
 type History = {
   readonly main: Figures & { readonly model?: string; readonly requests: number; readonly spans: [number, number][] }
   readonly runs: AgentRun[]
+  /** Runs the main thread launched before the cut with no file in the session's folder. */
+  readonly missing: readonly string[]
+  /** When the rebuild's time runs out, by `$.clock.now()`. */
+  readonly until: number
 }
 
 // Sessions rebuilt in this module copy: each lands once.
@@ -1908,7 +1922,7 @@ async function readThread(
   until: number,
   seen: Seen,
 ): Promise<Thread | undefined> {
-  const thread: Thread = { requests: new Map(), marks: [] }
+  const thread: Thread = { requests: new Map(), marks: [], launched: new Set() }
   const isMain = file.agentId === undefined
   let isFirst = file.agentId !== undefined
   const isRead = await readLines($, file.path, file.size, until, (line, isLast) => {
@@ -1928,9 +1942,21 @@ async function readThread(
       const ids = [...line.matchAll(ANSWERED)].flatMap(([, id]) => (id ? [id] : []))
       if (at !== undefined && at < cutAt && !line.includes('"isSidechain":true')) thread.marks.push({ at, kind: 'result', ids })
     }
-    if (!isStart && !isRequest && !isNotice && !isTurn) return true
+    // An Agent call's result names the run it launched (`toolUseResult.agentId`,
+    // whether it ran in the background or not). A fork that copied the main
+    // thread but no run files (`--fork-session`, a rewind in the desktop app)
+    // still names its origin's runs there. A quoted key has its quotes escaped,
+    // so only rows with a real one are parsed.
+    const isLaunch = isResult && line.includes('"toolUseResult":{') && line.includes('"agentId":"')
+    if (!isStart && !isRequest && !isNotice && !isTurn && !isLaunch) return true
     const row = parsed(line)
     if (!row) return isLast
+    if (isLaunch && row.type === 'user' && row.isSidechain !== true && isRecord(row.toolUseResult)) {
+      const at = timeOf(row.timestamp)
+      if (at === undefined) return false
+      const agentId = textOf(row.toolUseResult.agentId)
+      if (at < cutAt && agentId !== undefined && AGENT_ID.test(agentId)) thread.launched.add(agentId)
+    }
     if (isTurn && row.type === 'user' && row.isSidechain !== true) {
       const at = timeOf(row.timestamp)
       if (at === undefined) return false
@@ -2167,7 +2193,58 @@ async function readHistory($: EngineInterface, id: string, cutAt: number): Promi
   }))
   const { last, ...sums } = figuresOf(mainThread)
   const spans = turnSpans(mainThread.marks)
-  return { main: { ...sums, model: last?.model, requests: mainThread.requests.size, spans }, runs }
+  const missing = [...mainThread.launched].filter(agentId => !names.has(`agent-${agentId}.jsonl`))
+  return { main: { ...sums, model: last?.model, requests: mainThread.requests.size, spans }, runs, missing, until }
+}
+
+// A run's ids: its own, and the agent id the engine gave it.
+const idsOf = (a: AgentRun): string[] => (a.agentId ? [a.id, a.agentId] : [a.id])
+
+// Runs a fork's main thread launched before the fork whose files were not
+// copied (`--fork-session`, a rewind in the desktop app): the origin's
+// snapshot, when the panel saved one, still holds them with their figures,
+// and the runs they started. The main thread's figures leave subagents'
+// requests out, so nothing counts twice. Other sessions' snapshots are only
+// read, straight from the store: `readable` stays this process's own, so a
+// borrow never opens or closes another session's writes. An absent or damaged
+// snapshot is skipped. A refused call or the rebuild's time running out
+// throws or answers undefined, so the rebuild lands whole or not at all and a
+// marked session tries again. `keys()` lists the oldest first and the origin
+// is most often among the newest: the newest SNAP_MAX_COUNT, newest first,
+// stopping once every run is found.
+async function borrowedRuns($: EngineInterface, id: string, missing: readonly string[], until: number): Promise<AgentRun[] | undefined> {
+  const wanted = new Set(missing)
+  const found: AgentRun[] = []
+  // Ids taken, and the agent ids a nested run can name as its parent.
+  const taken = new Set<string>()
+  const parents = new Set<string>()
+  const keys = (await $.store.keys())
+    .filter(k => k.startsWith(SNAP_PREFIX) && k !== SNAP_PREFIX + id)
+    .slice(-SNAP_MAX_COUNT)
+    .reverse()
+  for (const key of keys) {
+    if (wanted.size === 0) break
+    if ((await $.clock.now()) > until) return undefined
+    const snap = snapshotOf(await $.store.get(key))
+    if (!snap) continue
+    // The runs asked for, then every run they started, at any depth.
+    let isMore = true
+    while (isMore) {
+      isMore = false
+      for (const a of snap.agents) {
+        if (taken.has(a.id) || (a.agentId !== undefined && parents.has(a.agentId))) continue
+        const named = [a.agentId, a.id].find(x => x !== undefined && wanted.has(x))
+        const isNested = a.parentAgentId !== undefined && parents.has(a.parentAgentId)
+        if (named === undefined && !isNested) continue
+        if (named !== undefined) wanted.delete(named)
+        taken.add(a.id)
+        if (a.agentId !== undefined) parents.add(a.agentId)
+        found.push(restoredRun(a, snap.savedAt))
+        isMore = true
+      }
+    }
+  }
+  return found
 }
 
 // Rebuilds the session and puts it in place of what came from outside
@@ -2175,7 +2252,8 @@ async function readHistory($: EngineInterface, id: string, cutAt: number): Promi
 // what the live hooks added since. Runs first: a snapshot written between
 // the two writes keeps the runs and its mark, and the next resume completes
 // it without doubles. A rebuild that does not check out is tried again at
-// the next resume, as long as the mark stays.
+// the next resume, as long as the mark stays. Runs a fork did not copy come
+// from its origin's snapshot (borrowedRuns).
 async function rebuildSession($: EngineInterface, id: string, base: Figures, cutAt: number): Promise<void> {
   await storedRead
   const history = await readHistory($, id, cutAt)
@@ -2186,11 +2264,20 @@ async function rebuildSession($: EngineInterface, id: string, base: Figures, cut
   if (!history || (history.main.requests === 0 && history.runs.length === 0)) return
   // An estimate with no request behind it: a file the rebuild cannot read.
   if (base.costUsd > 0 && history.main.requests === 0) return
+  const listed = new Set([...(await read($, agents)), ...history.runs].flatMap(idsOf))
+  const missing = history.missing.filter(agentId => !listed.has(agentId))
+  const lent = missing.length > 0 ? await borrowedRuns($, id, missing, history.until) : []
+  // A refused read of the store or no time left: nothing changes, as for the files.
+  if (!lent) return
+  // A nested run borrowed may have a file of its own here: the file wins.
+  const fromFiles = new Set(history.runs.flatMap(idsOf))
+  const borrowed = lent.filter(a => !idsOf(a).some(x => fromFiles.has(x)))
   if ((await read($, main)).sessionId !== id || rebuilt.has(id)) return
   rebuilt.add(id)
   await update($, agents, list => {
-    const have = new Set(list.flatMap(a => (a.agentId ? [a.id, a.agentId] : [a.id])))
-    return [...history.runs.filter(a => !have.has(a.id)), ...list].slice(-MAX_RUNS)
+    const have = new Set(list.flatMap(idsOf))
+    const runs = [...history.runs, ...borrowed].filter(a => !idsOf(a).some(x => have.has(x)))
+    return [...runs.sort((a, b) => a.startedAt - b.startedAt), ...list].slice(-MAX_RUNS)
   })
   const more = (is: number, was: number): number => Math.max(0, is - was)
   await update($, main, prev =>
