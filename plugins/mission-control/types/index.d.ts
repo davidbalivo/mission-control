@@ -73,11 +73,7 @@ export type Limit = {
 export type Main = {
   model?: string
   effort?: string
-  /** Input tokens of the last response; absent before the first response. */
-  ctxTokens?: number
-  /** The model's context window, in tokens. */
-  ctxWindow?: number
-  /** `ctxTokens` over `ctxWindow`, 0 to 100; absent before the first response. */
+  /** Share of the context window used, 0 to 100; absent before the first response. */
   ctxPct?: number
   /** Tokens sent (cache reads and writes included) plus tokens generated. */
   tokens: number

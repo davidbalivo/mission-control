@@ -753,9 +753,6 @@ const limitsOf = (list: readonly Limit[]): { label: string; pct: number }[] =>
     })
     .slice(0, 2)
 
-// A window size reads `1M`, not `1.0M`.
-const fmtWindow = (n: number): string => (n >= 1e6 && n % 1e6 === 0 ? `${n / 1e6}M` : fmtTokens(n))
-
 const svgText = (x: number, y: number, size: number, cls: string, body: string, extra = ''): string =>
   `<text class="${cls}" x="${x}" y="${y}" font-family="${FONT}" font-size="${size}" font-variant-numeric="tabular-nums"${extra}>${body}</text>`
 const END = ' text-anchor="end"'
@@ -810,11 +807,11 @@ const spaced = (groups: Figure[][], maxW: number, y: number, size = SIZE): strin
 // outside plus PAD inside, and mirrors both on the left, so the right side
 // keeps the agent rows' columns.
 // Main thread: the title with the model on its right; then one row for the
-// context and one per limit window, all of one shape: its label on the left,
-// its bar, its percentage at the end on the time column. The context's row is the first and
-// the larger one: a bold label over its tokens, a thicker bar and a larger
-// percentage in its level's color. Every bar starts and ends on the same two
-// edges. Then a rule and the tokens sent and generated, on the right.
+// context and one per limit window, all alike: the label on the left, a bar,
+// the percentage at the end on the time column. Only the color tells the
+// context apart: its bar and percentage take its level's color. Every bar
+// starts and ends on the same two edges. Then a rule and the tokens sent and
+// generated, on the right.
 const PAD = 12
 // A function, not a constant: ARROW_W and ROW_GAP are declared further down.
 const cardInset = (): number => ARROW_W + ROW_GAP - PAD
@@ -829,36 +826,26 @@ const CARD_GAP_BELOW = 16
 const Y_TITLE = CARD_TOP + CARD_PAD_TOP
 // The panel's type scale, four steps used everywhere: SIZE_CAPS for the card
 // titles; SIZE_SMALL for column labels, units, secondary figures and the
-// limits' percentages; SIZE for names and figures; SIZE_KEY for the one figure
-// each card leads with (the context's percentage, the session's cost) and the
-// folder. The agent rows use the same two sizes as SIZE and SIZE_SMALL, as
+// percentages of the context and the limits; SIZE for names and figures;
+// SIZE_KEY for the figure the usage card leads with (the session's cost) and
+// the folder. The agent rows use the same two sizes as SIZE and SIZE_SMALL, as
 // literals.
 const SIZE_CAPS = 10
 const SIZE_SMALL = 11
 const SIZE = 12
 const SIZE_KEY = 14
-// The main thread's card, top to bottom: the context's row (its label at
-// Y_CTX, its tokens at Y_CTX_SUB, bar and percentage centered on CTX_MID, or
-// on the label alone with no tokens line), the limit rows LIMIT_LINE apart at
-// fixed places (the card keeps its height when the window shows up), the rule,
-// the tokens line.
-const Y_CTX = Y_TITLE + 28
-const Y_CTX_SUB = Y_CTX + 16
-// The middle of the label's caps and the tokens' line under it.
-const CTX_MID = Y_CTX + 4
-const CTX_BAR_H = 4
-const LIMIT_BAR_H = 2
-// The first limit row's baseline: its middle 36 px under the context's when
-// the context has its tokens line, 40 px when it has none.
-const Y_LIMIT = Y_CTX + 44
+// The main thread's card, top to bottom: the rows (the context, then each
+// limit window) ROW_LINE apart from Y_ROWS, the rule, the tokens line.
+const Y_ROWS = Y_TITLE + 28
+const ROW_LINE = 26
+const BAR_H = 2
 // A text's middle: half its cap height (~0.7 em) above the baseline.
 const midOf = (baseline: number, size: number): number => baseline - size * 0.35
-const LIMIT_LINE = 26
 const RULE_BELOW = 18
 const TOKENS_BELOW = 24
-/** The rule's y and the tokens line's, after `limits` limit rows. */
+/** The rule's y and the tokens line's, after the context's row and `limits` limit rows. */
 const mainRows = (limits: number) => {
-  const yLast = limits ? Y_LIMIT + LIMIT_LINE * (limits - 1) : Y_CTX_SUB
+  const yLast = Y_ROWS + ROW_LINE * limits
   const yRule = yLast + RULE_BELOW
   const yTokens = yRule + TOKENS_BELOW
   return { yRule, yTokens, bottom: yTokens + CARD_PAD_BOTTOM }
@@ -910,25 +897,25 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
       : xml(fitText(name, SIZE, modelW))
   const pct = Math.round(m.ctxPct ?? 0)
   const pctClass = ctxLevel(pct)
-  const ctxSub = m.ctxWindow ? `${fmtTokens(m.ctxTokens ?? 0)} / ${fmtWindow(m.ctxWindow)}` : ''
-  const ctxTokens = m.ctxWindow
-    ? `<tspan class="t">${xml(fmtTokens(m.ctxTokens ?? 0))}</tspan><tspan class="mk"> / ${xml(fmtWindow(m.ctxWindow))}</tspan>`
-    : ''
-  // Without a window there is no tokens line: the row centers on its label alone.
-  const ctxMid = ctxSub ? CTX_MID : midOf(Y_CTX, SIZE)
 
-  // The bars' edges: right of the label column (the labels and the context's
-  // tokens) and left of the percentages, whose column fits the context's.
+  // The rows: the context, its percentage always in its level's color, then
+  // each limit window, its percentage in `.t` while grey.
   const limits = limitsOf(m.limits)
-  // Digits measured as 8s: drawn tabular, every digit is as wide, so the bars
-  // stay put as the figures change.
-  const labelW =
-    Math.max(boldWidth(S.context, SIZE), textWidth(ctxSub.replace(/\d/g, '8'), SIZE_SMALL) * 1.08, ...limits.map(l => textWidth(`${l.label} ${S.limit}`, SIZE))) + 14
+  const rows = [
+    { label: S.context, pct, bar: pctClass, text: pctClass },
+    ...limits.map(l => {
+      const cls = limitLevel(l.pct)
+      return { label: `${l.label} ${S.limit}`, pct: l.pct, bar: cls, text: cls === 'ml' ? 't' : cls }
+    }),
+  ]
+  // The bars' edges: right of the label column and left of the percentages,
+  // whose column fits three digits (drawn tabular, every digit is as wide).
+  const labelW = Math.max(...rows.map(r => textWidth(r.label, SIZE))) + 14
   // Whole pixels, so the thin bars' rounded ends stay crisp.
   const barX = Math.round(x0 + labelW)
-  // The percentages' column fits the context's, the larger.
-  const barW = Math.max(20, Math.round(c3 - boldWidth('888%', SIZE_KEY) - 16 - barX))
-  const bar = (mid: number, h: number, p: number, cls: string): string => {
+  const barW = Math.max(20, Math.round(c3 - boldWidth('888%', SIZE_SMALL) - 16 - barX))
+  const bar = (mid: number, p: number, cls: string): string => {
+    const h = BAR_H
     const y = Math.round(mid - h / 2)
     return (
       `<rect class="k" x="${barX}" y="${y}" width="${barW}" height="${h}" rx="${h / 2}"/>` +
@@ -936,19 +923,13 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
     )
   }
 
-  const ctxRow =
-    svgText(x0, Y_CTX, SIZE, 'ml', xml(S.context), BOLD) +
-    (ctxTokens ? svgText(x0, Y_CTX_SUB, SIZE_SMALL, 't', ctxTokens) : '') +
-    bar(ctxMid, CTX_BAR_H, pct, pctClass) +
-    svgText(c3, Math.round(ctxMid + SIZE_KEY * 0.35), SIZE_KEY, pctClass, `${pct}%`, END + BOLD)
-  const limitRows = limits
-    .map((l, i) => {
-      const y = Y_LIMIT + LIMIT_LINE * i
-      const cls = limitLevel(l.pct)
+  const rowsSvg = rows
+    .map((r, i) => {
+      const y = Y_ROWS + ROW_LINE * i
       return (
-        svgText(x0, y, SIZE, 'ml', xml(`${l.label} ${S.limit}`)) +
-        bar(midOf(y, SIZE), LIMIT_BAR_H, l.pct, cls) +
-        svgText(c3, y, SIZE_SMALL, cls === 'ml' ? 't' : cls, `${l.pct}%`, END + BOLD)
+        svgText(x0, y, SIZE, 'ml', xml(r.label)) +
+        bar(midOf(y, SIZE), r.pct, r.bar) +
+        svgText(c3, y, SIZE_SMALL, r.text, `${r.pct}%`, END + BOLD)
       )
     })
     .join('')
@@ -966,8 +947,7 @@ const headerSvg = (W: number, where: Env, m: Main): string => {
     `${svgText(x0, Y_ID, SIZE_KEY, 't', xml(folder), BOLD)}${path}${pill}
 ${cardPath(cx, CARD_TOP, cardW, bottom)}
 ${sectionTitle(x0, Y_TITLE, S.mainThread)}${svgText(c3, Y_TITLE, SIZE, 'ml', model, END)}
-${ctxRow}
-${limitRows}
+${rowsSvg}
 <rect class="k" x="${x0}" y="${yRule}" width="${c3 - x0}" height="1"/>
 ${svgText(x0, yTokens, SIZE, 'mk', xml(S.tokens))}${svgText(c3, yTokens, SIZE, 't', tokens, END)}`,
   )
@@ -1419,7 +1399,7 @@ const mainCost = (m: Main): string => `${m.isCostRestored ? '~' : ''}${fmtCost(m
 
 // The main thread's section in words: for a screen reader and the terminal.
 const mainSummary = (m: Main): string[] => [
-  `${S.context} ${m.ctxPct ?? 0}%${m.ctxWindow ? ` ${fmtTokens(m.ctxTokens ?? 0)} / ${fmtWindow(m.ctxWindow)}` : ''}`,
+  `${S.context} ${Math.round(m.ctxPct ?? 0)}%`,
   `${mainCost(m)} · ${fmtTokens(m.tokens)} ${S.tokensWord} · in ${fmtTokens(m.inputTokens)} out ${fmtTokens(m.outputTokens)}`,
   ...limitsOf(m.limits).map(l => `${l.label} ${S.limit} ${l.pct}%`),
 ]
@@ -1427,8 +1407,6 @@ const mainSummary = (m: Main): string[] => [
 // The main thread's context and the account's limits, as the engine measured them.
 const measured = (prev: Main, u: Pick<SessionUsage, 'context' | 'rateLimits'>): Main => ({
   ...prev,
-  ctxTokens: u.context.tokens,
-  ctxWindow: u.context.window,
   ctxPct: u.context.percent,
   limits: u.rateLimits.map(r => ({ kind: r.kind, pct: r.percentUsed })),
 })
